@@ -7,6 +7,8 @@
         "OverworldGeneratorMultinoise::ctor": "0x07F6F1D0",
         "OverworldGeneratorMultinoise::dtor": "0x07FB8CA0",
         "OverworldGeneratorMultinoise::getPreliminarySurfaceLevel": "0x07F823F0",
+        "ClimateParameters::sampleTargetPoint": "0x07F320C0",
+        "BiomeRTree::search": "0x07EBC870",
         "LevelData::_getValue": "0x020D41E0",
         "LevelData::sGeneratorKey": "0x139EE708",
         "LevelData::sSpawnPosKey": "0x139EE518"
@@ -26,6 +28,11 @@
         "owGenPrelimSurfVidx": 1,
         "owGenGetBiomeSourceVidx": 49,
         "biomeSourceGetBiomeVidx": 12,
+        "biomeSrcClimatePtr": 8,
+        "biomeSrcRTreeRoot": 40,
+        "biomeSrcRTreeIsLeaf": 184,
+        "biomeSrcRTreeValid": 200,
+        "rtreeNodeBiomePtr": 136,
         "biomeIdOffset": 360,
         "biomeNameOffset": 408
       }

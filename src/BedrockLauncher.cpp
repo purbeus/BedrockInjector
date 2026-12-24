@@ -289,7 +289,7 @@ void PersistManifestFromUi() {
             "BedrockInjector Host Runtime",
             "BedrockInjector.dll",
             "offsets.json",
-            "bedrockinjector_host.log",
+            "bedrockinjector.log",
             anyModEnabled,
             5
         });
@@ -420,14 +420,19 @@ void AppendUnifiedLog(const std::filesystem::path& logsDir, const char* tag, con
 
 void ResetUnifiedLogs(const std::filesystem::path& logsDir) {
     std::error_code ec;
-    const auto mainLog = logsDir / L"bedrockinjector.log";
-    HANDLE hTrunc = CreateFileW(mainLog.c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
-                                nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (hTrunc != INVALID_HANDLE_VALUE) CloseHandle(hTrunc);
+    const auto truncFile = [](const std::filesystem::path& p) {
+        HANDLE h = CreateFileW(p.c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                               nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
+    };
+    truncFile(logsDir / L"bedrockinjector.log");
+    truncFile(logsDir / L"vibrantpt_calibration.log");
     std::filesystem::remove(logsDir / L"bedrockinjector_crash.log", ec);
     std::filesystem::remove(logsDir / L"vibrantpt_crash.log", ec);
     std::filesystem::remove(logsDir / L"bedrocklod_crash.log", ec);
     std::filesystem::remove(logsDir / L"bedrockinjector_host.log", ec);
+    std::filesystem::remove(logsDir / L"bedrocklod.log", ec);
+    std::filesystem::remove(logsDir / L"vibrantpt_standalone.log", ec);
 }
 
 bool PollStartupHealth(std::wstring& outDiag) {

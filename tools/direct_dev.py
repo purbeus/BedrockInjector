@@ -1,0 +1,426 @@
+#!/usr/bin/env python3
+"""
+BedrockInjector Direct-Mode Developer CLI (stdlib-only, Python 3).
+Single-command build/verify/stage/ACL, source probing, atomic patching, and git sync
+across BedrockInjector, VibrantPT, and BedrockLOD.
+"""
+import argparse
+import difflib
+import hashlib
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+PROJECTS_ROOT = Path(r"C:\Users\kaize\Documents\Projects")
+RUNTIME_DIR   = PROJECTS_ROOT / "BedrockRuntime"
+XMAKE_EXE     = Path(r"C:\Users\kaize\xmake\xmake.exe")
+
+REPOS = {
+    "injector":  PROJECTS_ROOT / "BedrockInjector",
+    "vibrantpt": PROJECTS_ROOT / "VibrantPT",
+    "lod":       PROJECTS_ROOT / "BedrockLOD",
+}
+REPO_ALIASES = {
+    "bedrockinjector": "injector",
+    "injector":        "injector",
+    "vibrantpt":       "vibrantpt",
+    "vpt":             "vibrantpt",
+    "bedrocklod":      "lod",
+    "lod":             "lod",
+}
+
+ALLOWED_DEP_PREFIXES = ("api-ms-win-", "ext-ms-win-", "vcruntime", "msvcp", "ucrtbase")
+ALLOWED_SYS_DLLS = {
+    "kernel32.dll", "user32.dll", "gdi32.dll", "advapi32.dll", "shell32.dll", "ole32.dll",
+    "imm32.dll", "d3d12.dll", "dxgi.dll", "d3dcompiler_47.dll", "ntdll.dll", "shlwapi.dll",
+    "comdlg32.dll", "comctl32.dll", "ws2_32.dll", "bcrypt.dll", "version.dll", "dwmapi.dll",
+}
+FORBIDDEN_GIT_EXTS = (".dll", ".pdb", ".exe", ".log", ".csv", ".sqlite", ".sqlite-wal", ".sqlite-shm", ".lnk")
+
+
+def sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest().upper()
+
+
+def run_cmd(cmd, cwd: Path | None = None, check: bool = True) -> subprocess.CompletedProcess:
+    res = subprocess.run(cmd, cwd=str(cwd) if cwd else None, text=True, capture_output=True)
+    if check and res.returncode != 0:
+        if res.stdout:
+            print(res.stdout)
+        if res.stderr:
+            print(res.stderr, file=sys.stderr)
+        raise SystemExit(f"[ERROR] Command failed (rc={res.returncode}): {cmd}")
+    return res
+
+
+def find_dumpbin() -> Path | None:
+    for root in (
+        Path(r"C:\Program Files (x86)\Microsoft Visual Studio"),
+        Path(r"C:\Program Files\Microsoft Visual Studio"),
+    ):
+        if not root.is_dir():
+            continue
+        matches = sorted(root.glob(r"*\*\VC\Tools\MSVC\*\bin\Hostx64\x64\dumpbin.exe"), reverse=True)
+        if matches:
+            return matches[0]
+    return None
+
+
+def is_process_running(exe_name: str) -> bool:
+    res = subprocess.run(["tasklist", "/FI", f"IMAGENAME eq {exe_name}", "/NH"], text=True, capture_output=True)
+    return exe_name.lower() in (res.stdout or "").lower()
+
+
+def kill_if_running(exe_name: str) -> None:
+    if is_process_running(exe_name):
+        print(f"[direct_dev] Stopping running {exe_name}...")
+        subprocess.run(["taskkill", "/F", "/IM", exe_name], text=True, capture_output=True)
+
+
+def safe_copy(src: Path, dst: Path) -> None:
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        shutil.copy2(src, dst)
+    except PermissionError:
+        old = dst.with_name(dst.name + ".old")
+        try:
+            if old.exists():
+                old.unlink()
+        except OSError:
+            pass
+        if dst.exists():
+            dst.rename(old)
+        shutil.copy2(src, dst)
+
+
+def verify_binary_deps_and_exports(dumpbin: Path, bin_path: Path, expected_export: str | None = None) -> None:
+    res = run_cmd([str(dumpbin), "/NOLOGO", "/DEPENDENTS", str(bin_path)])
+    for ln in res.stdout.splitlines():
+        s = ln.strip()
+        lo = s.lower()
+        if not lo.endswith(".dll") or "dump of file" in lo:
+            continue
+        if lo in ALLOWED_SYS_DLLS or lo.startswith(ALLOWED_DEP_PREFIXES):
+            continue
+        raise SystemExit(f"[ERROR] Unexpected non-system DLL import in {bin_path.name}: {s}")
+    if expected_export:
+        exp = run_cmd([str(dumpbin), "/NOLOGO", "/EXPORTS", str(bin_path)])
+        if expected_export not in exp.stdout:
+            raise SystemExit(f"[ERROR] Missing export {expected_export} in {bin_path.name}")
+
+
+def cmd_build(args) -> int:
+    target = args.target.lower()
+    targets = ["injector", "vibrantpt", "lod"] if target == "all" else [REPO_ALIASES.get(target, target)]
+    for t in targets:
+        if t not in REPOS:
+            raise SystemExit(f"[ERROR] Unknown build target: {args.target} (use all|injector|vibrantpt|lod)")
+
+    if is_process_running("Minecraft.Windows.exe"):
+        print("[WARN] Minecraft.Windows.exe is currently running! Staged DLLs may be locked until closed.", file=sys.stderr)
+    kill_if_running("BedrockLauncher.exe")
+    kill_if_running("BedrockInjector.exe")
+
+    # 1. ABI verification gates
+    if "vibrantpt" in targets or "injector" in targets:
+        res = run_cmd([sys.executable, "tools/check_abi.py"], cwd=REPOS["vibrantpt"])
+        print(res.stdout.strip())
+    if "lod" in targets or "injector" in targets:
+        res = run_cmd([sys.executable, "tools/check_abi.py"], cwd=REPOS["lod"])
+        print(res.stdout.strip())
+
+    # 2. xmake builds
+    if not XMAKE_EXE.is_file():
+        raise SystemExit(f"[ERROR] xmake not found at {XMAKE_EXE}")
+
+    built_bins: list[tuple[Path, Path, str | None]] = []
+    extra_copies: list[tuple[Path, Path]] = []
+
+    if "injector" in targets:
+        print("[direct_dev] Building BedrockInjector (exe, launcher, dll)...")
+        res = run_cmd([str(XMAKE_EXE), "build", "BedrockInjector", "BedrockLauncher", "BedrockInjectorDll"], cwd=REPOS["injector"])
+        print(res.stdout.strip())
+        rel = REPOS["injector"] / "build" / "windows" / "x64" / "release"
+        built_bins.extend([
+            (rel / "BedrockInjector.exe", RUNTIME_DIR / "BedrockInjector.exe", None),
+            (rel / "BedrockLauncher.exe", RUNTIME_DIR / "BedrockLauncher.exe", None),
+            (rel / "BedrockInjector.dll", RUNTIME_DIR / "BedrockInjector.dll", "BedrockInjector_QueryHostApiV1"),
+        ])
+        for pdb_src, pdb_dst in [
+            (rel / "BedrockInjector.pdb",     RUNTIME_DIR / "BedrockInjector.pdb"),
+            (rel / "BedrockLauncher.pdb",     RUNTIME_DIR / "BedrockLauncher.pdb"),
+            (rel / "BedrockInjector.dll.pdb", RUNTIME_DIR / "BedrockInjector.dll.pdb"),
+            (rel / "BedrockInjectorDll.pdb",  RUNTIME_DIR / "BedrockInjector.dll.pdb"),
+        ]:
+            if pdb_src.is_file():
+                extra_copies.append((pdb_src, pdb_dst))
+        extra_copies.append((REPOS["injector"] / "offsets.json", RUNTIME_DIR / "offsets.json"))
+        for bat in ("Collect-BedrockAudit.bat", "Package-Release.bat"):
+            bp = REPOS["injector"] / "tools" / bat
+            if bp.is_file():
+                extra_copies.append((bp, RUNTIME_DIR / bat))
+
+    if "vibrantpt" in targets:
+        print("[direct_dev] Building VibrantPT (DXIL + DLL)...")
+        res = run_cmd([str(XMAKE_EXE), "build", "-P", "mod", "VibrantPT"], cwd=REPOS["vibrantpt"])
+        print(res.stdout.strip())
+        rel = REPOS["vibrantpt"] / "build" / "windows" / "x64" / "release"
+        built_bins.append((rel / "VibrantPT.dll", RUNTIME_DIR / "VibrantPT" / "VibrantPT.dll", "VibrantPT_QueryInteropV1"))
+        if (rel / "VibrantPT.pdb").is_file():
+            extra_copies.append((rel / "VibrantPT.pdb", RUNTIME_DIR / "VibrantPT" / "VibrantPT.pdb"))
+        vpt_packs = REPOS["vibrantpt"] / "packs"
+        if vpt_packs.is_dir():
+            shutil.copytree(vpt_packs, RUNTIME_DIR / "VibrantPT" / "packs", dirs_exist_ok=True)
+        for cfg_name in ("offsets.json", "vibrantpt_biomes.json", "vibrantpt_clouds.json"):
+            for cand in (REPOS["vibrantpt"] / "mod" / cfg_name, REPOS["vibrantpt"] / cfg_name):
+                if cand.is_file():
+                    extra_copies.append((cand, RUNTIME_DIR / "VibrantPT" / cfg_name))
+                    break
+
+    if "lod" in targets:
+        print("[direct_dev] Building BedrockLOD (DLL + Seeder)...")
+        res = run_cmd([str(XMAKE_EXE), "build", "-P", "mod", "BedrockLOD", "BedrockLOD-Seeder"], cwd=REPOS["lod"])
+        print(res.stdout.strip())
+        rel = REPOS["lod"] / "build" / "windows" / "x64" / "release"
+        built_bins.extend([
+            (rel / "BedrockLOD.dll",        RUNTIME_DIR / "BedrockLOD" / "BedrockLOD.dll", None),
+            (rel / "BedrockLOD-Seeder.exe", RUNTIME_DIR / "BedrockLOD" / "BedrockLOD-Seeder.exe", None),
+        ])
+        for pdb_name in ("BedrockLOD.pdb", "BedrockLOD-Seeder.pdb"):
+            if (rel / pdb_name).is_file():
+                extra_copies.append((rel / pdb_name, RUNTIME_DIR / "BedrockLOD" / pdb_name))
+        lod_off = REPOS["lod"] / "offsets.json"
+        if lod_off.is_file():
+            extra_copies.append((lod_off, RUNTIME_DIR / "BedrockLOD" / "offsets.json"))
+
+    # 3. Verify imports & exports via dumpbin
+    dumpbin = find_dumpbin()
+    if dumpbin is None:
+        raise SystemExit("[ERROR] dumpbin.exe not found in Visual Studio installation.")
+    for src, _, exp in built_bins:
+        verify_binary_deps_and_exports(dumpbin, src, exp)
+    print(f"[direct_dev] dumpbin verified 0 forbidden imports & required exports across {len(built_bins)} binary(s).")
+
+    # 4. Stage files & verify exact SHA-256 parity
+    for src, dst in extra_copies:
+        if src.is_file():
+            safe_copy(src, dst)
+    print("[direct_dev] Staged binaries (built == staged SHA-256 parity):")
+    for src, dst, _ in built_bins:
+        safe_copy(src, dst)
+        h_src = sha256_file(src)
+        h_dst = sha256_file(dst)
+        if h_src != h_dst:
+            raise SystemExit(f"[ERROR] SHA-256 mismatch staging {src} -> {dst}")
+        kb = dst.stat().st_size / 1024.0
+        print(f"  {dst.name:24s} {kb:8.1f} KB  SHA256={h_dst}")
+
+    # 5. Refresh AppContainer ACLs
+    if not args.no_acl:
+        (RUNTIME_DIR / "logs").mkdir(parents=True, exist_ok=True)
+        (RUNTIME_DIR / "lod_cache").mkdir(parents=True, exist_ok=True)
+        for path, perm in (
+            (RUNTIME_DIR,               "*S-1-15-2-1:(OI)(CI)(RX)"),
+            (RUNTIME_DIR / "logs",      "*S-1-15-2-1:(OI)(CI)(M)"),
+            (RUNTIME_DIR / "lod_cache", "*S-1-15-2-1:(OI)(CI)(M)"),
+        ):
+            r = run_cmd(["icacls", str(path), "/grant", perm, "/T", "/Q"])
+            print(f"[icacls] {path.name}: {r.stdout.strip().splitlines()[-1] if r.stdout.strip() else 'OK'}")
+
+    print("[direct_dev] BUILD + VERIFY + STAGE + ACL COMPLETE.")
+    return 0
+
+
+def resolve_repo_file(spec: str) -> tuple[str, Path, str | None]:
+    parts = spec.split(":", 2)
+    if len(parts) < 2:
+        raise SystemExit(f"[ERROR] Invalid spec '{spec}'. Expected repo:relpath[:start-end]")
+    repo_key = REPO_ALIASES.get(parts[0].lower())
+    if repo_key is None:
+        raise SystemExit(f"[ERROR] Unknown repo alias '{parts[0]}'")
+    fp = REPOS[repo_key] / parts[1]
+    extra = parts[2] if len(parts) == 3 else None
+    return repo_key, fp, extra
+
+
+def cmd_probe(args) -> int:
+    out_dir = REPOS["injector"] / "docs" / "audits"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    out_path = out_dir / "direct_probe_latest.txt"
+    lines = ["=== DIRECT-MODE SOURCE PROBE ==="]
+
+    for spec in args.slices:
+        _, fp, rng = resolve_repo_file(spec)
+        lines.append("")
+        lines.append(f"=== SLICE: {fp} ({rng or 'all'}) ===")
+        if not fp.is_file():
+            lines.append("(missing)")
+            continue
+        fl = fp.read_text(encoding="utf-8", errors="replace").splitlines()
+        s, e = 1, len(fl)
+        if rng:
+            if "-" in rng:
+                a, b = rng.split("-", 1)
+                s = max(1, int(a)) if a else 1
+                e = min(len(fl), int(b)) if b else len(fl)
+            else:
+                s = e = max(1, min(len(fl), int(rng)))
+        lines.append(f"lines={s}..{e} / {len(fl)}")
+        for i in range(s, e + 1):
+            lines.append(f"{i:5d}: {fl[i - 1]}")
+
+    for gspec in (args.grep or []):
+        _, fp, pat = resolve_repo_file(gspec)
+        lines.append("")
+        lines.append(f"=== GREP: {fp} /{pat}/ ===")
+        if not fp.is_file() or not pat:
+            lines.append("(missing file or pattern)")
+            continue
+        rx = re.compile(pat, re.IGNORECASE)
+        fl = fp.read_text(encoding="utf-8", errors="replace").splitlines()
+        hits = 0
+        for idx, ln in enumerate(fl):
+            if rx.search(ln):
+                lo = max(0, idx - 3)
+                hi = min(len(fl) - 1, idx + 3)
+                for j in range(lo, hi + 1):
+                    mark = ">" if j == idx else " "
+                    lines.append(f"{mark}{j + 1:5d}: {fl[j]}")
+                lines.append("---")
+                hits += 1
+                if hits >= 40:
+                    lines.append("... truncated after 40 hits ...")
+                    break
+        if hits == 0:
+            lines.append("(0 matches)")
+
+    out_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    print(f"[direct_dev] Wrote {out_path} ({out_path.stat().st_size / 1024.0:.1f} KB, {len(lines)} lines)")
+    if not args.no_open:
+        subprocess.Popen(["explorer.exe", f"/select,{out_path}"])
+    return 0
+
+
+def cmd_apply_patch(args) -> int:
+    patch_path = Path(args.patch_json)
+    if not patch_path.is_file():
+        raise SystemExit(f"[ERROR] Patch file not found: {patch_path}")
+    ops = json.loads(patch_path.read_text(encoding="utf-8"))
+    if not isinstance(ops, list) or not ops:
+        raise SystemExit("[ERROR] Patch JSON must be a non-empty array of edit objects.")
+
+    # Phase 1: Load and validate 100% of anchors in memory (atomic all-or-nothing)
+    file_texts: dict[Path, str] = {}
+    orig_texts: dict[Path, str] = {}
+    for idx, op in enumerate(ops):
+        repo_key = REPO_ALIASES.get(str(op.get("repo", "")).lower())
+        if repo_key is None:
+            raise SystemExit(f"[ERROR] Edit #{idx}: invalid repo '{op.get('repo')}'")
+        fp = REPOS[repo_key] / op["file"]
+        if not fp.is_file():
+            raise SystemExit(f"[ERROR] Edit #{idx}: file not found: {fp}")
+        if fp not in file_texts:
+            raw = fp.read_text(encoding="utf-8")
+            file_texts[fp] = raw
+            orig_texts[fp] = raw
+        old = op["old"]
+        new = op["new"]
+        expected_cnt = int(op.get("count", 1))
+        found_cnt = file_texts[fp].count(old)
+        if expected_cnt > 0 and found_cnt != expected_cnt:
+            raise SystemExit(
+                f"[ERROR] Edit #{idx} ({fp.name}): anchor match count={found_cnt}, expected={expected_cnt}. "
+                "Aborted atomically; 0 files modified."
+            )
+        if found_cnt == 0:
+            raise SystemExit(f"[ERROR] Edit #{idx} ({fp.name}): anchor not found. Aborted atomically; 0 files modified.")
+        file_texts[fp] = file_texts[fp].replace(old, new, expected_cnt) if expected_cnt > 0 else file_texts[fp].replace(old, new)
+
+    # Phase 2: Commit all validated file writes & print unified diff summary
+    for fp, new_txt in file_texts.items():
+        fp.write_text(new_txt, encoding="utf-8", newline="")
+        diff = list(difflib.unified_diff(
+            orig_texts[fp].splitlines(),
+            new_txt.splitlines(),
+            fromfile=f"a/{fp.name}",
+            tofile=f"b/{fp.name}",
+            n=2,
+            lineterm="",
+        ))
+        added = sum(1 for d in diff if d.startswith("+") and not d.startswith("+++"))
+        removed = sum(1 for d in diff if d.startswith("-") and not d.startswith("---"))
+        print(f"[patch] {fp}: +{added}/-{removed} lines")
+
+    if args.build:
+        b_args = argparse.Namespace(target=args.build, no_acl=False)
+        return cmd_build(b_args)
+    return 0
+
+
+def cmd_git_sync(args) -> int:
+    msg = args.message.strip()
+    if not msg:
+        raise SystemExit("[ERROR] Commit message must be non-empty.")
+
+    for name, repo in REPOS.items():
+        st = run_cmd(["git", "status", "--porcelain"], cwd=repo).stdout.splitlines()
+        if not st:
+            sha = run_cmd(["git", "rev-parse", "--short", "HEAD"], cwd=repo).stdout.strip()
+            branch = run_cmd(["git", "rev-parse", "--abbrev-ref", "HEAD"], cwd=repo).stdout.strip()
+            print(f"[git-sync] {repo.name} ({branch}): clean @ {sha}")
+            continue
+
+        # Hygiene gate: refuse forbidden binaries/logs/audits
+        for ln in st:
+            rel = ln[3:].strip().strip('"').replace("\\", "/")
+            lo = rel.lower()
+            if "docs/audits/" in lo or any(lo.endswith(ext) for ext in FORBIDDEN_GIT_EXTS):
+                raise SystemExit(f"[ERROR] Refusing to stage forbidden artifact in {repo.name}: {rel}")
+
+        run_cmd(["git", "add", "-A"], cwd=repo)
+        run_cmd(["git", "commit", "-m", msg], cwd=repo)
+        branch = run_cmd(["git", "rev-parse", "--abbrev-ref", "HEAD"], cwd=repo).stdout.strip()
+        run_cmd(["git", "push", "origin", branch], cwd=repo)
+        sha = run_cmd(["git", "rev-parse", "--short", "HEAD"], cwd=repo).stdout.strip()
+        print(f"[git-sync] {repo.name} ({branch}): committed & pushed @ {sha}")
+    return 0
+
+
+def main() -> int:
+    p = argparse.ArgumentParser(description="BedrockInjector Direct-Mode Dev CLI")
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    pb = sub.add_parser("build", help="ABI-check, xmake-build, dumpbin-verify, stage, and apply ACLs")
+    pb.add_argument("target", nargs="?", default="all", help="all | injector | vibrantpt | lod")
+    pb.add_argument("--no-acl", action="store_true", help="Skip icacls refresh")
+    pb.set_defaults(func=cmd_build)
+
+    pp = sub.add_parser("probe", help="Dump source slices and regex greps into direct_probe_latest.txt")
+    pp.add_argument("slices", nargs="*", help="repo:relpath:start-end")
+    pp.add_argument("--grep", action="append", help="repo:relpath:pattern")
+    pp.add_argument("--no-open", action="store_true", help="Do not open Explorer window")
+    pp.set_defaults(func=cmd_probe)
+
+    pa = sub.add_parser("apply-patch", help="Atomic all-or-nothing multi-file find/replace patcher")
+    pa.add_argument("patch_json", help="Path to JSON patch list")
+    pa.add_argument("--build", default=None, help="Optional build target after applying patch")
+    pa.set_defaults(func=cmd_apply_patch)
+
+    pg = sub.add_parser("git-sync", help="Verify git hygiene, commit, and push all dirty repos")
+    pg.add_argument("message", help="Commit message")
+    pg.set_defaults(func=cmd_git_sync)
+
+    args = p.parse_args()
+    return args.func(args)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

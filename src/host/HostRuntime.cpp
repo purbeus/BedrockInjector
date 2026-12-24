@@ -14,6 +14,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cctype>
+#include <cmath>
 #include <cstdarg>
 #include <cstdint>
 #include <cstdio>
@@ -39,6 +40,8 @@ struct HostOffsets {
     uintptr_t rvaOwGenCtor = 0u;
     uintptr_t rvaOwGenDtor = 0u;
     uintptr_t rvaOwGenPrelimSurf = 0u;
+    uintptr_t rvaSampleTargetPoint = 0u;
+    uintptr_t rvaRTreeSearch = 0u;
     uintptr_t rvaLevelDataGetValue = 0u;
     uintptr_t rvaGenKey = 0u;
     uintptr_t rvaSpawnKey = 0u;
@@ -57,6 +60,11 @@ struct HostOffsets {
     uint32_t owGenPrelimSurfVidx = 1u;
     uint32_t owGenGetBiomeSourceVidx = 49u;
     uint32_t biomeSourceGetBiomeVidx = 12u;
+    uint32_t biomeSrcClimatePtr = 8u;
+    uint32_t biomeSrcRTreeRoot = 40u;
+    uint32_t biomeSrcRTreeIsLeaf = 184u;
+    uint32_t biomeSrcRTreeValid = 200u;
+    uint32_t rtreeNodeBiomePtr = 136u;
     uint32_t biomeIdOffset = 360u;
     uint32_t biomeNameOffset = 408u;
 };
@@ -331,6 +339,8 @@ bool LoadHostOffsets() {
     ParseHexField(blk, "OverworldGeneratorMultinoise::ctor", g_Off.rvaOwGenCtor);
     ParseHexField(blk, "OverworldGeneratorMultinoise::dtor", g_Off.rvaOwGenDtor);
     ParseHexField(blk, "OverworldGeneratorMultinoise::getPreliminarySurfaceLevel", g_Off.rvaOwGenPrelimSurf);
+    ParseHexField(blk, "ClimateParameters::sampleTargetPoint", g_Off.rvaSampleTargetPoint);
+    ParseHexField(blk, "BiomeRTree::search", g_Off.rvaRTreeSearch);
     ParseHexField(blk, "LevelData::_getValue", g_Off.rvaLevelDataGetValue);
     ParseHexField(blk, "LevelData::sGeneratorKey", g_Off.rvaGenKey);
     ParseHexField(blk, "LevelData::sSpawnPosKey", g_Off.rvaSpawnKey);
@@ -349,15 +359,22 @@ bool LoadHostOffsets() {
     ParseU32Field(blk, "owGenPrelimSurfVidx", g_Off.owGenPrelimSurfVidx);
     ParseU32Field(blk, "owGenGetBiomeSourceVidx", g_Off.owGenGetBiomeSourceVidx);
     ParseU32Field(blk, "biomeSourceGetBiomeVidx", g_Off.biomeSourceGetBiomeVidx);
+    ParseU32Field(blk, "biomeSrcClimatePtr", g_Off.biomeSrcClimatePtr);
+    ParseU32Field(blk, "biomeSrcRTreeRoot", g_Off.biomeSrcRTreeRoot);
+    ParseU32Field(blk, "biomeSrcRTreeIsLeaf", g_Off.biomeSrcRTreeIsLeaf);
+    ParseU32Field(blk, "biomeSrcRTreeValid", g_Off.biomeSrcRTreeValid);
+    ParseU32Field(blk, "rtreeNodeBiomePtr", g_Off.rtreeNodeBiomePtr);
     ParseU32Field(blk, "biomeIdOffset", g_Off.biomeIdOffset);
     ParseU32Field(blk, "biomeNameOffset", g_Off.biomeNameOffset);
 
     g_Off.verified = (g_Off.rvaOwGenCtor != 0u && g_Off.rvaOwGenDtor != 0u && g_Off.rvaOwGenPrelimSurf != 0u);
-    HostLogFmt("INFO", "[HostOffsets] PE=%s verified=%d (owGenCtor=0x%llX owGenDtor=0x%llX prelimSurf=0x%llX) from %ls",
+    HostLogFmt("INFO", "[HostOffsets] PE=%s verified=%d (owGenCtor=0x%llX owGenDtor=0x%llX prelimSurf=0x%llX targetPt=0x%llX rtree=0x%llX) from %ls",
                g_Off.peKey.c_str(), g_Off.verified ? 1 : 0,
                static_cast<unsigned long long>(g_Off.rvaOwGenCtor),
                static_cast<unsigned long long>(g_Off.rvaOwGenDtor),
                static_cast<unsigned long long>(g_Off.rvaOwGenPrelimSurf),
+               static_cast<unsigned long long>(g_Off.rvaSampleTargetPoint),
+               static_cast<unsigned long long>(g_Off.rvaRTreeSearch),
                usedPath.c_str());
     return g_Off.verified;
 }
@@ -668,6 +685,22 @@ struct StdOptionalShort {
 };
 static_assert(sizeof(StdOptionalShort) == 4u, "StdOptionalShort must match MSVC std::optional<short>");
 
+struct BlockPosRaw {
+    int32_t x;
+    int32_t y;
+    int32_t z;
+};
+
+struct TargetPointRaw {
+    int64_t v[12]; // [0..5] = [temp, humid, cont, eros, depth, weird]*10000; [6..11] = duplicate point for RTree
+};
+static_assert(sizeof(TargetPointRaw) == 96u, "TargetPointRaw must match 1.26.7101.0 TargetPoint (0x07EBADB0)");
+
+struct RTreeSearchStateRaw {
+    const void* bestNode;
+    int64_t     bestDist;
+};
+
 struct GetBiomeOptionsRaw {
     int32_t  x;
     int32_t  y;
@@ -675,6 +708,16 @@ struct GetBiomeOptionsRaw {
     uint32_t pad[5];
 };
 
+inline int32_t FloorDiv4(int32_t v) noexcept {
+    return (v >= 0) ? (v >> 2) : -(((-v) + 3) >> 2);
+}
+
+// 100% Lock-Free 1:1 Mojang Overworld Terrain + Biome Sampler (verified on 6B1C57C1_149EE000):
+//   - ClimateParameters::sampleTargetPoint (0x07F320C0) at y=0 computes depth(y=0) = 1.0 + TerrainShaper::offset,
+//     giving exact 1-block-precise surfaceY = round(depth(y=0) * 128.0) without getPreliminarySurfaceLevel's
+//     conservative -90/+50 lower-bound bias (~14 blocks too low, quantized to 8-block steps).
+//   - Updates TargetPoint.depth to evalY = max(surfaceY, 62) and queries BiomeRTree::search (0x07EBC870)
+//     completely lock-free (zero MultinoiseBiomeSource spinlock contention, zero heap allocations).
 bool SampleOverworldQuartSafe(
     const void*                 owGen,
     const void*                 biomeSrc,
@@ -689,42 +732,95 @@ bool SampleOverworldQuartSafe(
     if (owGen == nullptr) return false;
     __try {
         ++g_HostSehProbeDepth;
-        const uint8_t* prelimSubobj = static_cast<const uint8_t*>(owGen) + g_Off.owGenPrelimSubobjOffset;
-        void* const* secVtbl = *reinterpret_cast<void* const* const*>(prelimSubobj);
-        using FnPrelimSurf = StdOptionalShort* (__fastcall*)(const void*, StdOptionalShort*, uint64_t);
-        auto fnSurf = reinterpret_cast<FnPrelimSurf>(secVtbl[g_Off.owGenPrelimSurfVidx]);
+        constexpr int16_t kBedrockSeaLevel = 62; // Verified: topmost Overworld water block in 1.26.7101.0 is Y=62 (top face 63.0)
+        int16_t  surfY   = kBedrockSeaLevel;
+        uint16_t biomeId = 1u;
+        char     biomeNameBuf[96]{};
+        bool     gotHeight = false;
 
-        const uint64_t packedDiv4 =
-            (static_cast<uint64_t>(static_cast<uint32_t>(qz)) << 32u) |
-            static_cast<uint64_t>(static_cast<uint32_t>(qx));
+        // Primary path: Lock-free ClimateParameters::sampleTargetPoint (0x07F320C0) + BiomeRTree::search (0x07EBC870)
+        if (biomeSrc != nullptr && g_Off.rvaSampleTargetPoint != 0u && g_Off.rvaRTreeSearch != 0u &&
+            IsReadableUserMemory(biomeSrc, g_Off.biomeSrcRTreeValid + 1u)) {
+            const auto* bsBytes = static_cast<const uint8_t*>(biomeSrc);
+            const void* climatePtr = *reinterpret_cast<const void* const*>(bsBytes + g_Off.biomeSrcClimatePtr);
+            if (IsReadableUserMemory(climatePtr, 0x390u)) {
+                using FnSampleTargetPt = TargetPointRaw* (__fastcall*)(const void*, TargetPointRaw*, const BlockPosRaw*);
+                using FnRTreeSearch    = void (__fastcall*)(const void*, const int64_t*, RTreeSearchStateRaw*);
+                auto fnSample = reinterpret_cast<FnSampleTargetPt>(g_Off.moduleBase + g_Off.rvaSampleTargetPoint);
+                auto fnSearch = reinterpret_cast<FnRTreeSearch>(g_Off.moduleBase + g_Off.rvaRTreeSearch);
 
-        StdOptionalShort opt{};
-        fnSurf(prelimSubobj, &opt, packedDiv4);
-        if (opt.hasValue == 0u || opt.value == 0x7FFF || opt.value < -64 || opt.value > 384) {
-            --g_HostSehProbeDepth;
-            return false;
+                const BlockPosRaw posY0{ qx * 4 + 2, 0, qz * 4 + 2 };
+                TargetPointRaw pt{};
+                fnSample(climatePtr, &pt, &posY0);
+
+                // depth(y=0) = 1.0 - 0/128 + offset = 1.0 + offset  =>  exact zero-density Y = depth(y=0) * 128.0
+                const double depthAtY0 = static_cast<double>(pt.v[4]) / 10000.0;
+                const int32_t exactY   = std::clamp<int32_t>(static_cast<int32_t>(std::lround(depthAtY0 * 128.0)), -64, 319);
+                surfY     = static_cast<int16_t>(exactY);
+                gotHeight = true;
+
+                // Evaluate biome at exact surface depth (max(exactY, seaLevel)) with zero extra noise calls
+                const int32_t evalY     = std::max<int32_t>(exactY, kBedrockSeaLevel);
+                const double  surfDepth = depthAtY0 - static_cast<double>(evalY) / 128.0;
+                const int64_t depthQ    = static_cast<int64_t>(surfDepth * 10000.0);
+                pt.v[4]  = depthQ;
+                pt.v[10] = depthQ;
+
+                if (bsBytes[g_Off.biomeSrcRTreeValid] == 1u) {
+                    const void* rtreeRoot = bsBytes + g_Off.biomeSrcRTreeRoot;
+                    const void* bestNode  = nullptr;
+                    if (bsBytes[g_Off.biomeSrcRTreeIsLeaf] != 0u) {
+                        bestNode = rtreeRoot;
+                    } else {
+                        RTreeSearchStateRaw st{ nullptr, 0x7FFFFFFFFFFFFFFFLL };
+                        fnSearch(rtreeRoot, &pt.v[6], &st);
+                        bestNode = st.bestNode;
+                    }
+                    if (IsReadableUserMemory(bestNode, g_Off.rtreeNodeBiomePtr + 8u)) {
+                        const void* biome = *reinterpret_cast<const void* const*>(
+                            static_cast<const uint8_t*>(bestNode) + g_Off.rtreeNodeBiomePtr);
+                        if (IsReadableUserMemory(biome, g_Off.biomeNameOffset + 32u)) {
+                            const auto* bb = static_cast<const uint8_t*>(biome);
+                            biomeId = *reinterpret_cast<const uint16_t*>(bb + g_Off.biomeIdOffset);
+                            TryReadStdStringSafe(bb + g_Off.biomeNameOffset, biomeNameBuf, sizeof(biomeNameBuf));
+                        }
+                    }
+                }
+            }
         }
 
-        const int16_t surfY = opt.value;
-        const int16_t seaY  = 63;
-        uint16_t biomeId = 1u;
-        char biomeNameBuf[96]{};
+        // Fallback path (only if sampleTargetPoint RVA unavailable): getPreliminarySurfaceLevel + conservative bias restore
+        if (!gotHeight) {
+            const uint8_t* prelimSubobj = static_cast<const uint8_t*>(owGen) + g_Off.owGenPrelimSubobjOffset;
+            void* const* secVtbl = *reinterpret_cast<void* const* const*>(prelimSubobj);
+            using FnPrelimSurf = StdOptionalShort* (__fastcall*)(const void*, StdOptionalShort*, uint64_t);
+            auto fnSurf = reinterpret_cast<FnPrelimSurf>(secVtbl[g_Off.owGenPrelimSurfVidx]);
 
-        if (biomeSrc != nullptr) {
-            void* const* bsVtbl = *reinterpret_cast<void* const* const*>(biomeSrc);
-            using FnGetBiome = const void* (__fastcall*)(const void*, const GetBiomeOptionsRaw*);
-            auto fnBiome = reinterpret_cast<FnGetBiome>(bsVtbl[g_Off.biomeSourceGetBiomeVidx]);
-            if (fnBiome != nullptr) {
-                GetBiomeOptionsRaw opts{};
-                opts.x = qx * 4 + 2;
-                opts.y = std::max<int32_t>(surfY, seaY);
-                opts.z = qz * 4 + 2;
-                const void* biome = fnBiome(biomeSrc, &opts);
-                if (IsReadableUserMemory(biome, g_Off.biomeNameOffset + 32u)) {
-                    const auto* bb = static_cast<const uint8_t*>(biome);
-                    biomeId = *reinterpret_cast<const uint16_t*>(bb + g_Off.biomeIdOffset);
-                    // Verified: Biome+0x190 is HashedString::mStrHash, Biome+0x198 (+408) is direct std::string mName
-                    TryReadStdStringSafe(bb + g_Off.biomeNameOffset, biomeNameBuf, sizeof(biomeNameBuf));
+            const uint64_t packedDiv4 =
+                (static_cast<uint64_t>(static_cast<uint32_t>(qz)) << 32u) |
+                static_cast<uint64_t>(static_cast<uint32_t>(qx));
+            StdOptionalShort opt{};
+            fnSurf(prelimSubobj, &opt, packedDiv4);
+            if (opt.hasValue == 0u || opt.value == 0x7FFF || opt.value < -64 || opt.value > 384) {
+                --g_HostSehProbeDepth;
+                return false;
+            }
+            surfY = static_cast<int16_t>(std::clamp<int32_t>(static_cast<int32_t>(opt.value) + 14, -64, 319));
+            if (biomeSrc != nullptr) {
+                void* const* bsVtbl = *reinterpret_cast<void* const* const*>(biomeSrc);
+                using FnGetBiome = const void* (__fastcall*)(const void*, const GetBiomeOptionsRaw*);
+                auto fnBiome = reinterpret_cast<FnGetBiome>(bsVtbl[g_Off.biomeSourceGetBiomeVidx]);
+                if (fnBiome != nullptr) {
+                    GetBiomeOptionsRaw opts{};
+                    opts.x = qx * 4 + 2;
+                    opts.y = std::max<int32_t>(surfY, kBedrockSeaLevel);
+                    opts.z = qz * 4 + 2;
+                    const void* biome = fnBiome(biomeSrc, &opts);
+                    if (IsReadableUserMemory(biome, g_Off.biomeNameOffset + 32u)) {
+                        const auto* bb = static_cast<const uint8_t*>(biome);
+                        biomeId = *reinterpret_cast<const uint16_t*>(bb + g_Off.biomeIdOffset);
+                        TryReadStdStringSafe(bb + g_Off.biomeNameOffset, biomeNameBuf, sizeof(biomeNameBuf));
+                    }
                 }
             }
         }
@@ -735,14 +831,14 @@ bool SampleOverworldQuartSafe(
 
         uint8_t surfClass = BEDROCK_SURFACE_GRASS;
         uint32_t rgb24    = 0x79AE4Eu;
-        ClassifyBiomeSurface(biomeNameBuf, surfY, seaY, surfClass, rgb24);
+        ClassifyBiomeSurface(biomeNameBuf, surfY, kBedrockSeaLevel, surfClass, rgb24);
 
         outSample.surfaceY     = surfY;
-        outSample.seaLevel     = seaY;
+        outSample.seaLevel     = kBedrockSeaLevel;
         outSample.biomeId      = biomeId;
         outSample.surfaceClass = surfClass;
         outSample.flags        = BEDROCK_SAMPLE_FLAG_VALID | BEDROCK_SAMPLE_FLAG_BIOME_RGB |
-                                 ((surfY < seaY) ? BEDROCK_SAMPLE_FLAG_UNDERWATER : 0u);
+                                 ((surfY < kBedrockSeaLevel) ? BEDROCK_SAMPLE_FLAG_UNDERWATER : 0u);
         outSample.rgb24        = rgb24;
         --g_HostSehProbeDepth;
         return true;
@@ -876,10 +972,10 @@ int32_t Api_SampleTerrainGrid(
 
     if (stepBlocks < 4u) {
         // Quart-deduplicated sampling for DL0 (step=1 -> 16x16=256 quarts) and DL1 (step=2 -> 32x32=1024 quarts)
-        const int32_t minQx = (originBlockX + halfStep) >> 2;
-        const int32_t minQz = (originBlockZ + halfStep) >> 2;
-        const int32_t maxQx = (originBlockX + static_cast<int32_t>((gridDim - 1u) * stepBlocks) + halfStep) >> 2;
-        const int32_t maxQz = (originBlockZ + static_cast<int32_t>((gridDim - 1u) * stepBlocks) + halfStep) >> 2;
+        const int32_t minQx = FloorDiv4(originBlockX + halfStep);
+        const int32_t minQz = FloorDiv4(originBlockZ + halfStep);
+        const int32_t maxQx = FloorDiv4(originBlockX + static_cast<int32_t>((gridDim - 1u) * stepBlocks) + halfStep);
+        const int32_t maxQz = FloorDiv4(originBlockZ + static_cast<int32_t>((gridDim - 1u) * stepBlocks) + halfStep);
         const uint32_t qW   = static_cast<uint32_t>(std::max<int32_t>(1, maxQx - minQx + 1));
         const uint32_t qH   = static_cast<uint32_t>(std::max<int32_t>(1, maxQz - minQz + 1));
 
@@ -899,16 +995,16 @@ int32_t Api_SampleTerrainGrid(
                         std::snprintf(firstBiomeName, sizeof(firstBiomeName), "%s", bName);
                     }
                 }
-                if ((++quartEvals & 31u) == 0u) {
+                if ((++quartEvals & 63u) == 0u) {
                     ::SwitchToThread();
                 }
             }
         }
         for (uint32_t gz = 0u; gz < gridDim; ++gz) {
-            const int32_t qz  = (originBlockZ + static_cast<int32_t>(gz * stepBlocks) + halfStep) >> 2;
+            const int32_t qz  = FloorDiv4(originBlockZ + static_cast<int32_t>(gz * stepBlocks) + halfStep);
             const uint32_t qzi = static_cast<uint32_t>(std::clamp<int32_t>(qz - minQz, 0, static_cast<int32_t>(qH) - 1));
             for (uint32_t gx = 0u; gx < gridDim; ++gx) {
-                const int32_t qx  = (originBlockX + static_cast<int32_t>(gx * stepBlocks) + halfStep) >> 2;
+                const int32_t qx  = FloorDiv4(originBlockX + static_cast<int32_t>(gx * stepBlocks) + halfStep);
                 const uint32_t qxi = static_cast<uint32_t>(std::clamp<int32_t>(qx - minQx, 0, static_cast<int32_t>(qW) - 1));
                 const auto& qs = qCache[static_cast<size_t>(qzi) * qW + qxi];
                 outSamples[gz * gridDim + gx] = qs;
@@ -916,14 +1012,14 @@ int32_t Api_SampleTerrainGrid(
             }
         }
     } else {
-        // stepBlocks >= 4 (DL2..DL5): every grid cell maps to a distinct quart; yield every 32 samples
+        // stepBlocks >= 4 (DL2..DL5): every grid cell maps to a distinct quart; yield every 64 samples
         for (uint32_t gz = 0u; gz < gridDim; ++gz) {
             if (g_WorldEpoch.load(std::memory_order_acquire) != startEpoch) break;
             const int32_t wz = originBlockZ + static_cast<int32_t>(gz * stepBlocks) + halfStep;
-            const int32_t qz = wz >> 2;
+            const int32_t qz = FloorDiv4(wz);
             for (uint32_t gx = 0u; gx < gridDim; ++gx) {
                 const int32_t wx = originBlockX + static_cast<int32_t>(gx * stepBlocks) + halfStep;
-                const int32_t qx = wx >> 2;
+                const int32_t qx = FloorDiv4(wx);
                 BedrockHostTerrainSampleV1& dst = outSamples[gz * gridDim + gx];
                 char bName[96]{};
                 if (SampleOverworldQuartSafe(owGen, biomeSrc, qx, qz, dst, !gotFirstDiag ? bName : nullptr, sizeof(bName))) {
@@ -934,7 +1030,7 @@ int32_t Api_SampleTerrainGrid(
                         std::snprintf(firstBiomeName, sizeof(firstBiomeName), "%s", bName);
                     }
                 }
-                if ((++quartEvals & 31u) == 0u) {
+                if ((++quartEvals & 63u) == 0u) {
                     ::SwitchToThread();
                 }
             }

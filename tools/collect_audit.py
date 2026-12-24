@@ -44,7 +44,7 @@ def dump_text_smart(path: Path, head_n: int = 80, tail_n: int = 240, include_war
         important = [
             f"L{idx + head_n + 1}: {ln}"
             for idx, ln in enumerate(mid)
-            if any(tok in ln for tok in ("[WARN]", "[ERROR]", "CRASH", "SampleGrid OK", "World switched", "[HorizonShadow]", "[BLAS_STAGE_FAIL]"))
+            if any(tok in ln for tok in ("[WARN]", "[ERROR]", "CRASH", "[HostGenParity]", "SampleGrid OK", "World switched", "[HorizonShadow]", "[BLAS_STAGE_FAIL]"))
         ]
         if important:
             add(f"--- middle WARN/ERROR/KEY lines ({len(important)} total, showing up to 120) ---")
@@ -198,19 +198,36 @@ dump_text_smart(RT_DIR / "bedrock_mods.json", 120, 120)
 
 logs_dir = RT_DIR / "logs"
 if logs_dir.is_dir():
+    unified_log = logs_dir / "bedrockinjector.log"
+    unified_mtime = unified_log.stat().st_mtime if unified_log.is_file() else 0.0
+
+    # Highlight [HostGenParity] and SampleGrid OK lines right at the top for instant verification
+    if unified_log.is_file():
+        u_lines = unified_log.read_text(encoding="utf-8", errors="replace").splitlines()
+        parity_hits = [ln for ln in u_lines if ("[HostGenParity]" in ln or "SampleGrid OK" in ln or "World switched:" in ln)]
+        if parity_hits:
+            add("")
+            add("=== HOST WORLDGEN PARITY & WORLD TRANSITIONS ===")
+            lines.extend(parity_hits[:40])
+
     # Unified logs first
-    dump_text_smart(logs_dir / "bedrockinjector.log", 100, 260, include_warn_err=True)
+    dump_text_smart(unified_log, 100, 260, include_warn_err=True)
     dump_text_smart(logs_dir / "bedrockinjector_crash.log", 120, 120)
     dump_hitch_digest(logs_dir / "vibrantpt_hitch.log")
     dump_calibration_summary(logs_dir / "vibrantpt_calibration.log")
-    # Settings JSONs & any standalone fallback logs
+    # Settings JSONs & any standalone fallback logs (omit obsolete legacy logs older than bedrockinjector.log)
     handled = {"bedrockinjector.log", "bedrockinjector_crash.log", "vibrantpt_hitch.log", "vibrantpt_calibration.log"}
+    legacy_dups = {"bedrocklod.log", "vibrantpt_standalone.log", "bedrockinjector_host.log", "bedrocklod_crash.log", "vibrantpt_crash.log"}
     for fn in sorted(os.listdir(logs_dir)):
-        if fn.lower() in handled:
+        lo = fn.lower()
+        if lo in handled:
             continue
         fp = logs_dir / fn
-        if fp.is_file() and fn.lower().endswith((".log", ".json")):
-            dump_text_smart(fp, 60, 140, include_warn_err=True)
+        if not fp.is_file() or not lo.endswith((".log", ".json")):
+            continue
+        if lo in legacy_dups and unified_mtime > 0.0 and fp.stat().st_mtime < unified_mtime:
+            continue
+        dump_text_smart(fp, 60, 140, include_warn_err=True)
 
 add("")
 add("=== LOD CACHE INVENTORY ===")
