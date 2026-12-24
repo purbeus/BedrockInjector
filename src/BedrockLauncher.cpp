@@ -266,7 +266,8 @@ void UpsertJsonKey(std::string& txt, const std::string& key, const std::string& 
             --prevNonWs;
         }
         const bool needComma = (prevNonWs > 0u && txt[prevNonWs - 1u] != '{' && txt[prevNonWs - 1u] != ',');
-        txt.insert(closeBrace, (needComma ? ",\n" : "\n") + std::string("  \"") + key + "\": " + rawVal + "\n");
+        const std::string insertion = (needComma ? ",\n" : "\n") + std::string("  \"") + key + "\": " + rawVal + "\n";
+        txt.replace(prevNonWs, closeBrace - prevNonWs, insertion);
     }
 }
 
