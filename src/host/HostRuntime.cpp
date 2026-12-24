@@ -591,12 +591,18 @@ void* __fastcall DetourOwGenDtor(void* self, uint32_t flags) {
     return g_OrigOwGenDtor(self, flags);
 }
 
+inline bool IsOceanOrRiverBiome(std::string_view biomeName) noexcept {
+    return (biomeName.find("ocean") != std::string_view::npos) ||
+           (biomeName.find("river") != std::string_view::npos);
+}
+
 uint8_t ClassifyBiomeTreeKind(
     std::string_view biomeName,
     int16_t          surfY,
     int16_t          seaLevel
 ) noexcept {
-    if (surfY < seaLevel) return 0u;
+    // Never sprout generated trees on underwater terrain or Y<=63 shorelines/beaches/sandbars
+    if (surfY < seaLevel || surfY <= 63) return 0u;
     auto has = [&](std::string_view sub) noexcept {
         return biomeName.find(sub) != std::string_view::npos;
     };
@@ -861,10 +867,22 @@ bool SampleOverworldQuartSafe(
             std::snprintf(outBiomeName, outBiomeNameCap, "%s", biomeNameBuf);
         }
 
+        // Coastal Y=62 shoreline parity fix:
+        // In Bedrock 1.26, Y=62 is the topmost water block and Y=63 is dry coastal land.
+        // Only ocean/river biomes at surfY<=62 are UNDERWATER; dry land biomes at Y=61..62 stay dry land (Y=63)!
+        const std::string_view biomeSv(biomeNameBuf);
+        const bool isWaterBiome = IsOceanOrRiverBiome(biomeSv);
+        if (!isWaterBiome && surfY >= 61 && surfY <= kBedrockSeaLevel) {
+            surfY = 63;
+        } else if (isWaterBiome && surfY == kBedrockSeaLevel) {
+            surfY = 61; // Strictly < kBedrockSeaLevel so ExpandCoarseSamplesTo64x64 preserves water cleanly
+        }
+        const bool isUnderwater = (surfY < kBedrockSeaLevel);
+
         uint8_t surfClass = BEDROCK_SURFACE_GRASS;
         uint32_t rgb24    = 0x79AE4Eu;
-        ClassifyBiomeSurface(biomeNameBuf, surfY, kBedrockSeaLevel, surfClass, rgb24);
-        const uint8_t treeKind = ClassifyBiomeTreeKind(biomeNameBuf, surfY, kBedrockSeaLevel);
+        ClassifyBiomeSurface(biomeSv, surfY, kBedrockSeaLevel, surfClass, rgb24);
+        const uint8_t treeKind = ClassifyBiomeTreeKind(biomeSv, surfY, kBedrockSeaLevel);
 
         outSample.surfaceY     = surfY;
         outSample.seaLevel     = kBedrockSeaLevel;
@@ -872,7 +890,7 @@ bool SampleOverworldQuartSafe(
         outSample.surfaceClass = surfClass;
         outSample.flags        = static_cast<uint8_t>(
                                      BEDROCK_SAMPLE_FLAG_VALID | BEDROCK_SAMPLE_FLAG_BIOME_RGB |
-                                     ((surfY < kBedrockSeaLevel) ? BEDROCK_SAMPLE_FLAG_UNDERWATER : 0u) |
+                                     (isUnderwater ? BEDROCK_SAMPLE_FLAG_UNDERWATER : 0u) |
                                      ((treeKind & 0x0Fu) << 4u));
         outSample.rgb24        = rgb24;
         --g_HostSehProbeDepth;
