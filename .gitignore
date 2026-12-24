@@ -1,0 +1,16 @@
+.xmake/
+build/
+bin/
+out/
+.vs/
+*.exe
+*.dll
+*.pdb
+*.ilk
+*.obj
+*.lib
+*.exp
+*.log
+*.csv
+*.lnk
+src_ref/
