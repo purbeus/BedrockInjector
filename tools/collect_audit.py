@@ -59,18 +59,29 @@ def dump_hitch_digest(path: Path) -> None:
         add("(missing)")
         return
     rows = []
+    hitch_events = []
     header = []
-    with path.open("r", encoding="utf-8", errors="replace", newline="") as f:
-        reader = csv.reader(f)
-        for row in reader:
+    with path.open("r", encoding="utf-8", errors="replace") as f:
+        for raw_line in f:
+            line = raw_line.strip()
+            if not line:
+                continue
+            if line.startswith("[Hitch]") or line.startswith("["):
+                hitch_events.append(line)
+                continue
+            row = next(csv.reader([line]))
             if not row:
                 continue
             if not header and ("present_ms" in row or "frame" in row[0].lower()):
                 header = [c.strip() for c in row]
                 continue
             rows.append(row)
-    add(f"total_data_rows={len(rows)}")
+    add(f"total_data_rows={len(rows)}  hitch_event_lines={len(hitch_events)}")
     if not rows:
+        if hitch_events:
+            add("--- LAST 10 [Hitch] EVENTS ---")
+            for ev in hitch_events[-10:]:
+                add("  " + ev)
         return
 
     pres_idx = 2
@@ -86,12 +97,14 @@ def dump_hitch_digest(path: Path) -> None:
     parsed = []
     culprits = Counter()
     for idx, r in enumerate(rows):
+        if len(r) <= pres_idx:
+            continue
         try:
-            pms = float(r[pres_idx]) if pres_idx < len(r) else 0.0
+            pms = float(r[pres_idx])
         except ValueError:
             continue
         culp = r[culprit_idx].strip() if (culprit_idx >= 0 and culprit_idx < len(r)) else (r[-1].strip() if r else "")
-        if culp:
+        if culp and not culp.startswith("["):
             culprits[culp] += 1
         parsed.append((pms, idx + 1, r))
 
@@ -125,6 +138,11 @@ def dump_hitch_digest(path: Path) -> None:
     add("--- LAST 15 ROWS ---")
     for r in rows[-15:]:
         add("  " + ",".join(r))
+
+    if hitch_events:
+        add(f"--- LAST 10 [Hitch] EVENT LINES (of {len(hitch_events)}) ---")
+        for ev in hitch_events[-10:]:
+            add("  " + ev)
 
 
 def dump_calibration_summary(path: Path) -> None:
