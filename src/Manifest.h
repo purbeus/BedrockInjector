@@ -118,6 +118,15 @@ inline ModManifest MakeDefaultManifest() {
     ModManifest m{};
     m.schemaVersion = 1;
     m.mods.push_back(ModManifestEntry{
+        "bedrockinjector_host",
+        "BedrockInjector Host Runtime",
+        "BedrockInjector.dll",
+        "offsets.json",
+        "bedrockinjector_host.log",
+        true,
+        5
+    });
+    m.mods.push_back(ModManifestEntry{
         "vibrantpt",
         "VibrantPT",
         "VibrantPT\\VibrantPT.dll",

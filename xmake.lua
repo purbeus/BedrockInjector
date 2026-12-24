@@ -1,34 +1,49 @@
-add_rules("mode.debug", "mode.release")
+set_project("BedrockInjector")
+set_version("1.1.0")
+set_languages("cxx20")
 
-if not has_config("vs_runtime") then
-    set_runtimes("MD")
-end
+add_rules("mode.release", "mode.debug")
+set_runtimes("MD")
 
+-- Shared CLI multi-mod injector (zero external runtime DLLs)
 target("BedrockInjector")
     set_kind("binary")
-    set_languages("c++20")
+    set_toolchains("clang-cl")
     set_symbols("debug")
-    if is_plat("windows") then
-        add_defines("NOMINMAX", "UNICODE", "_UNICODE")
-        add_cxflags("/utf-8", "/W4")
-        set_toolchains("clang-cl")
-        add_syslinks("kernel32", "advapi32", "user32", "shell32", "ole32")
-    end
-    add_includedirs("src")
     add_files("src/BedrockInjector.cpp")
-target_end()
+    add_includedirs("src")
+    add_cxxflags("/EHa", "/utf-8", "-W4", "-Wno-unused-parameter", "-Wno-missing-field-initializers", {force = true})
+    add_defines("UNICODE", "_UNICODE", "NOMINMAX", "WIN32_LEAN_AND_MEAN")
+    add_syslinks("user32", "ole32", "shell32", "advapi32", "shlwapi")
 
+-- Native Win32 GUI launcher + --silent mode (zero external runtime DLLs)
 target("BedrockLauncher")
     set_kind("binary")
-    set_languages("c++20")
+    set_toolchains("clang-cl")
     set_symbols("debug")
-    if is_plat("windows") then
-        add_defines("NOMINMAX", "UNICODE", "_UNICODE")
-        add_cxflags("/utf-8", "/W4")
-        set_toolchains("clang-cl")
-        add_ldflags("/SUBSYSTEM:WINDOWS", {force = true})
-        add_syslinks("user32", "gdi32", "comctl32", "shell32", "advapi32", "ole32", "version", "kernel32")
-    end
-    add_includedirs("src")
     add_files("src/BedrockLauncher.cpp")
-target_end()
+    add_includedirs("src")
+    add_cxxflags("/EHa", "/utf-8", "-W4", "-Wno-unused-parameter", "-Wno-missing-field-initializers", {force = true})
+    add_defines("UNICODE", "_UNICODE", "NOMINMAX", "WIN32_LEAN_AND_MEAN")
+    add_ldflags("/SUBSYSTEM:WINDOWS", {force = true})
+    add_syslinks("user32", "gdi32", "comctl32", "shell32", "ole32", "advapi32", "shlwapi")
+
+-- Priority-5 in-process shared host runtime (BedrockHostApiV1 + verified Bedrock WorldGenerator/LevelData)
+target("BedrockInjectorDll")
+    set_kind("shared")
+    set_basename("BedrockInjector")
+    set_toolchains("clang-cl")
+    set_symbols("debug")
+    add_files(
+        "src/host/HostRuntime.cpp",
+        "third_party/minhook/src/buffer.c",
+        "third_party/minhook/src/hook.c",
+        "third_party/minhook/src/trampoline.c",
+        "third_party/minhook/src/hde/hde64.c"
+    )
+    add_includedirs("src", "src/host", "third_party/minhook/include")
+    add_cxxflags("/EHa", "/utf-8", "-W4", "-Wno-unused-parameter", "-Wno-missing-field-initializers", {force = true})
+    add_cflags("/utf-8", "-Wno-unused-parameter", {force = true})
+    add_shflags("/PDB:build/windows/x64/release/BedrockInjector.dll.pdb", {force = true})
+    add_defines("UNICODE", "_UNICODE", "NOMINMAX", "WIN32_LEAN_AND_MEAN")
+    add_syslinks("user32", "advapi32")

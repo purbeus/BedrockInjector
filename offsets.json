@@ -1,0 +1,34 @@
+{
+  "schema_version": 1,
+  "versions": {
+    "6B1C57C1_149EE000": {
+      "version_name": "1.26.7101.0",
+      "rvas": {
+        "OverworldGeneratorMultinoise::ctor": "0x07F6F1D0",
+        "OverworldGeneratorMultinoise::dtor": "0x07FB8CA0",
+        "OverworldGeneratorMultinoise::getPreliminarySurfaceLevel": "0x07F823F0",
+        "LevelData::_getValue": "0x020D41E0",
+        "LevelData::sGeneratorKey": "0x139EE708",
+        "LevelData::sSpawnPosKey": "0x139EE518"
+      },
+      "structs": {
+        "dimLevel": 192,
+        "dimWorldGenerator": 480,
+        "dimGetDimIdVidx": 3,
+        "levelGetSeed32Vidx": 135,
+        "levelGetSeed64Vidx": 136,
+        "levelGetLevelDataVidx": 174,
+        "levelDataLevelName": 688,
+        "levelDataFlatOptions": 976,
+        "levelDataFastGenVal": 1584,
+        "levelDataFastGenFlag": 1588,
+        "owGenPrelimSubobjOffset": 112,
+        "owGenPrelimSurfVidx": 1,
+        "owGenGetBiomeSourceVidx": 49,
+        "biomeSourceGetBiomeVidx": 12,
+        "biomeIdOffset": 360,
+        "biomeNameOffset": 408
+      }
+    }
+  }
+}

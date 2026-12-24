@@ -272,9 +272,27 @@ void UpsertJsonKey(std::string& txt, const std::string& key, const std::string& 
 }
 
 void PersistManifestFromUi() {
+    const bool anyModEnabled = g_State.enableVibrantPt || g_State.enableBedrockLod;
+    bool hasHostEntry = false;
     for (auto& m : g_State.manifest.mods) {
+        if (m.id == "bedrockinjector_host") {
+            m.enabled  = anyModEnabled;
+            m.priority = 5;
+            hasHostEntry = true;
+        }
         if (m.id == "vibrantpt")  m.enabled = g_State.enableVibrantPt;
         if (m.id == "bedrocklod") m.enabled = g_State.enableBedrockLod;
+    }
+    if (!hasHostEntry) {
+        g_State.manifest.mods.insert(g_State.manifest.mods.begin(), ModManifestEntry{
+            "bedrockinjector_host",
+            "BedrockInjector Host Runtime",
+            "BedrockInjector.dll",
+            "offsets.json",
+            "bedrockinjector_host.log",
+            anyModEnabled,
+            5
+        });
     }
     SaveManifest(g_State.manifestPath, g_State.manifest);
 }
