@@ -591,6 +591,38 @@ void* __fastcall DetourOwGenDtor(void* self, uint32_t flags) {
     return g_OrigOwGenDtor(self, flags);
 }
 
+uint8_t ClassifyBiomeTreeKind(
+    std::string_view biomeName,
+    int16_t          surfY,
+    int16_t          seaLevel
+) noexcept {
+    if (surfY < seaLevel) return 0u;
+    auto has = [&](std::string_view sub) noexcept {
+        return biomeName.find(sub) != std::string_view::npos;
+    };
+    if (has("ocean") || has("river") || has("beach") || has("desert") ||
+        has("mushroom") || has("stony") || has("ice_spikes") ||
+        has("jagged_peaks") || has("frozen_peaks") || has("snowy_slopes") ||
+        has("snowy_plains") || has("ice_plains")) {
+        return 0u;
+    }
+    if (has("badlands") || has("mesa")) {
+        return has("wooded") ? 2u : 0u;
+    }
+    if (has("cherry"))                                           return 8u;
+    if (has("pale_garden"))                                      return 10u;
+    if (has("dark_forest") || has("roofed"))                     return 4u;
+    if (has("jungle") || has("bamboo"))                          return 6u;
+    if (has("snowy_taiga") || has("cold_taiga") || has("grove")) return 11u;
+    if (has("taiga") || has("spruce") || has("redwood") || has("pine")) return 5u;
+    if (has("birch"))                                            return 3u;
+    if (has("swamp") || has("mangrove"))                         return 9u;
+    if (has("savanna"))                                          return 7u;
+    if (has("forest"))                                           return 2u;
+    if (has("plains") || has("meadow") || has("sunflower") || has("windswept")) return 1u;
+    return 1u;
+}
+
 void ClassifyBiomeSurface(
     std::string_view biomeName,
     int16_t          surfY,
@@ -832,13 +864,16 @@ bool SampleOverworldQuartSafe(
         uint8_t surfClass = BEDROCK_SURFACE_GRASS;
         uint32_t rgb24    = 0x79AE4Eu;
         ClassifyBiomeSurface(biomeNameBuf, surfY, kBedrockSeaLevel, surfClass, rgb24);
+        const uint8_t treeKind = ClassifyBiomeTreeKind(biomeNameBuf, surfY, kBedrockSeaLevel);
 
         outSample.surfaceY     = surfY;
         outSample.seaLevel     = kBedrockSeaLevel;
         outSample.biomeId      = biomeId;
         outSample.surfaceClass = surfClass;
-        outSample.flags        = BEDROCK_SAMPLE_FLAG_VALID | BEDROCK_SAMPLE_FLAG_BIOME_RGB |
-                                 ((surfY < kBedrockSeaLevel) ? BEDROCK_SAMPLE_FLAG_UNDERWATER : 0u);
+        outSample.flags        = static_cast<uint8_t>(
+                                     BEDROCK_SAMPLE_FLAG_VALID | BEDROCK_SAMPLE_FLAG_BIOME_RGB |
+                                     ((surfY < kBedrockSeaLevel) ? BEDROCK_SAMPLE_FLAG_UNDERWATER : 0u) |
+                                     ((treeKind & 0x0Fu) << 4u));
         outSample.rgb24        = rgb24;
         --g_HostSehProbeDepth;
         return true;
