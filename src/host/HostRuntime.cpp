@@ -1,7 +1,10 @@
 // BedrockInjector.dll — Priority-5 Shared In-Process Host Runtime (BedrockHostApiV1)
-// Provides verified retail Bedrock 1.26.7101.0 (6B1C57C1_149EE000) LevelData metadata and
-// 1:1 Mojang OverworldGeneratorMultinoise + MultinoiseBiomeSource terrain/biome sampling
-// with ZERO MinHook collisions against VibrantPT.dll (priority 10) and BedrockLOD.dll (priority 20).
+// Provides:
+//   - Unified runtime logging (BedrockRuntime\logs\bedrockinjector.log) & shared VEH/SEH coordination
+//   - Verified retail Bedrock 1.26.7101.0 (6B1C57C1_149EE000) LevelData metadata (extracted synchronously
+//     on owner threads only — zero worker-thread ILevel* dereferences!)
+//   - 1:1 Mojang OverworldGeneratorMultinoise + MultinoiseBiomeSource quart-deduplicated terrain/biome sampling
+//   - Zero MinHook collisions against VibrantPT.dll (priority 10) and BedrockLOD.dll (priority 20)
 
 #include "host/BedrockHostApiV1.h"
 
@@ -22,14 +25,15 @@
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <vector>
 
 namespace bedrockinjector::host {
 namespace {
 
 struct HostOffsets {
-    bool      verified = false;
-    uintptr_t moduleBase = 0u;
+    bool        verified = false;
+    uintptr_t   moduleBase = 0u;
     std::string peKey;
 
     uintptr_t rvaOwGenCtor = 0u;
@@ -57,17 +61,15 @@ struct HostOffsets {
     uint32_t biomeNameOffset = 408u;
 };
 
-struct FlatLayerSpec {
-    std::string blockName;
-    int32_t     count = 1;
-};
-
 HMODULE               g_SelfModule = nullptr;
 std::filesystem::path g_DllDir;
 std::filesystem::path g_LogsDir;
+char                  g_LogPathA[MAX_PATH]{ "bedrockinjector.log" };
+char                  g_CrashPathA[MAX_PATH]{ "bedrockinjector_crash.log" };
 std::mutex            g_LogMutex;
-FILE*                 g_LogFile = nullptr;
+HANDLE                g_LogHandle = INVALID_HANDLE_VALUE;
 PVOID                 g_VehHandle = nullptr;
+std::atomic<uint32_t> g_CrashEntries{ 0u };
 HostOffsets           g_Off{};
 
 thread_local int g_HostSehProbeDepth = 0;
@@ -75,19 +77,17 @@ thread_local int g_HostSehProbeDepth = 0;
 SRWLOCK               g_GenLock = SRWLOCK_INIT;
 void*                 g_OwGenPtr = nullptr;
 const void*           g_OwBiomeSrcPtr = nullptr;
-void*                 g_ServerLevelPtr = nullptr;
+uint64_t              g_LoggedSampleEpoch = 0ull;
 
-void*                 g_ClientDimPtr = nullptr;
-void*                 g_ClientLevelPtr = nullptr;
 std::atomic<int32_t>  g_ActiveDimId{ -1 };
 std::atomic<bool>     g_WorldActive{ false };
 std::atomic<uint64_t> g_WorldEpoch{ 1ull };
 std::atomic<bool>     g_Initialized{ false };
 
-// Cached flat-world info parsed from FlatWorldLayers JSON (optional)
-std::mutex            g_MetaCacheMutex;
+// Pure POD cached world metadata (ONLY written synchronously on server/main threads while ILevel* is live!)
+std::mutex             g_MetaCacheMutex;
 BedrockHostWorldMetaV1 g_CachedMeta{};
-bool                  g_HasCachedMeta = false;
+bool                   g_HasCachedMeta = false;
 
 using FnOwGenCtor = void* (__fastcall*)(void* self, void* dim, uint64_t seed, void* biomeReg);
 using FnOwGenDtor = void* (__fastcall*)(void* self, uint32_t flags);
@@ -124,7 +124,6 @@ void InitDirectories() noexcept {
     const DWORD n = ::GetModuleFileNameW(g_SelfModule, buf, MAX_PATH);
     g_DllDir = (n > 0u) ? std::filesystem::path(buf).parent_path() : std::filesystem::current_path();
     std::error_code ec;
-    // Prefer <dll_dir>\logs when staged at BedrockRuntime\BedrockInjector.dll, else ..\logs if inside subdir
     const auto localLogs = g_DllDir / L"logs";
     const auto parentLogs = g_DllDir.parent_path() / L"logs";
     if (std::filesystem::is_directory(localLogs, ec)) {
@@ -135,42 +134,112 @@ void InitDirectories() noexcept {
         g_LogsDir = localLogs;
         std::filesystem::create_directories(g_LogsDir, ec);
     }
+    const std::string dirA = g_LogsDir.string();
+    const bool sep = (!dirA.empty() && (dirA.back() == '\\' || dirA.back() == '/'));
+    std::snprintf(g_LogPathA, sizeof(g_LogPathA), "%s%sbedrockinjector.log", dirA.c_str(), sep ? "" : "\\");
+    std::snprintf(g_CrashPathA, sizeof(g_CrashPathA), "%s%sbedrockinjector_crash.log", dirA.c_str(), sep ? "" : "\\");
 }
 
-void LogFmt(const char* lvl, const char* fmt, ...) noexcept {
+void WriteUnifiedLog(const char* modTag, const char* level, const char* msg) noexcept {
+    if (msg == nullptr) return;
     std::lock_guard<std::mutex> lk(g_LogMutex);
-    if (g_LogFile == nullptr && !g_LogsDir.empty()) {
-        const auto p = g_LogsDir / L"bedrockinjector_host.log";
-        _wfopen_s(&g_LogFile, p.c_str(), L"w");
+    if (g_LogHandle == INVALID_HANDLE_VALUE) {
+        g_LogHandle = ::CreateFileA(
+            g_LogPathA, FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE,
+            nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr
+        );
     }
-    if (g_LogFile == nullptr) return;
+    if (g_LogHandle == INVALID_HANDLE_VALUE) return;
+
     SYSTEMTIME st{};
     ::GetLocalTime(&st);
-    std::fprintf(g_LogFile, "[%02u:%02u:%02u.%03u][%s] ",
-                 st.wHour, st.wMinute, st.wSecond, st.wMilliseconds, lvl);
-    va_list ap;
-    va_start(ap, fmt);
-    std::vfprintf(g_LogFile, fmt, ap);
-    va_end(ap);
-    std::fputc('\n', g_LogFile);
-    std::fflush(g_LogFile);
+    char line[1280]{};
+    const int len = std::snprintf(
+        line, sizeof(line), "[%02u:%02u:%02u.%03u] [%s] [%s] %s\r\n",
+        st.wHour, st.wMinute, st.wSecond, st.wMilliseconds,
+        (modTag && modTag[0]) ? modTag : "HOST",
+        (level && level[0]) ? level : "INFO",
+        msg
+    );
+    if (len > 0) {
+        DWORD wr = 0u;
+        ::WriteFile(g_LogHandle, line, static_cast<DWORD>(std::min<int>(len, static_cast<int>(sizeof(line) - 1u))), &wr, nullptr);
+    }
 }
 
+void HostLogFmt(const char* lvl, const char* fmt, ...) noexcept {
+    char buf[1024]{};
+    va_list ap;
+    va_start(ap, fmt);
+    std::vsnprintf(buf, sizeof(buf), fmt, ap);
+    va_end(ap);
+    WriteUnifiedLog("HOST", lvl, buf);
+}
+
+// Unified VEH handler across all 3 DLLs (zero heap/std::string allocations, capped at 32 entries)
 LONG CALLBACK HostVehHandler(PEXCEPTION_POINTERS ep) noexcept {
     if (g_HostSehProbeDepth > 0) return EXCEPTION_CONTINUE_SEARCH;
     if (ep == nullptr || ep->ExceptionRecord == nullptr) return EXCEPTION_CONTINUE_SEARCH;
     const DWORD code = ep->ExceptionRecord->ExceptionCode;
-    if (code == EXCEPTION_ACCESS_VIOLATION || code == EXCEPTION_ILLEGAL_INSTRUCTION ||
-        code == EXCEPTION_STACK_OVERFLOW || code == 0xC0000409u) {
-        HMODULE mod = nullptr;
-        ::GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                             reinterpret_cast<LPCWSTR>(ep->ExceptionRecord->ExceptionAddress), &mod);
-        if (mod == g_SelfModule) {
-            const uintptr_t rel = reinterpret_cast<uintptr_t>(ep->ExceptionRecord->ExceptionAddress) -
-                                  reinterpret_cast<uintptr_t>(g_SelfModule);
-            LogFmt("CRASH", "Unhandled exception 0x%08lX at BedrockInjector.dll+0x%llX",
-                   code, static_cast<unsigned long long>(rel));
+    if (code == 0xE06D7363u || code == 0x406D1388u || code == 0x80000003u) return EXCEPTION_CONTINUE_SEARCH;
+    if (code != EXCEPTION_ACCESS_VIOLATION && code != EXCEPTION_ILLEGAL_INSTRUCTION &&
+        code != EXCEPTION_INT_DIVIDE_BY_ZERO && code != EXCEPTION_STACK_OVERFLOW && code != 0xC0000409u) {
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
+
+    const uint32_t entryIdx = g_CrashEntries.fetch_add(1u, std::memory_order_relaxed);
+    if (entryIdx >= 32u) return EXCEPTION_CONTINUE_SEARCH;
+
+    const void* addr = ep->ExceptionRecord->ExceptionAddress;
+    HMODULE hMod = nullptr;
+    char modA[MAX_PATH] = "<unknown>";
+    uintptr_t rva = 0u;
+    if (::GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                             static_cast<LPCSTR>(addr), &hMod) && hMod != nullptr) {
+        rva = reinterpret_cast<uintptr_t>(addr) - reinterpret_cast<uintptr_t>(hMod);
+        ::GetModuleFileNameA(hMod, modA, MAX_PATH);
+    }
+
+    uintptr_t rip = 0u, rsp = 0u, rax = 0u, rcx = 0u, rdx = 0u, r8 = 0u, r9 = 0u;
+    if (ep->ContextRecord != nullptr) {
+        rip = ep->ContextRecord->Rip;
+        rsp = ep->ContextRecord->Rsp;
+        rax = ep->ContextRecord->Rax;
+        rcx = ep->ContextRecord->Rcx;
+        rdx = ep->ContextRecord->Rdx;
+        r8  = ep->ContextRecord->R8;
+        r9  = ep->ContextRecord->R9;
+    }
+    const ULONG_PTR info0 = (ep->ExceptionRecord->NumberParameters > 0u) ? ep->ExceptionRecord->ExceptionInformation[0] : 0u;
+    const ULONG_PTR info1 = (ep->ExceptionRecord->NumberParameters > 1u) ? ep->ExceptionRecord->ExceptionInformation[1] : 0u;
+
+    HANDLE hFile = ::CreateFileA(
+        g_CrashPathA, FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE,
+        nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr
+    );
+    if (hFile != INVALID_HANDLE_VALUE) {
+        SYSTEMTIME st{};
+        ::GetLocalTime(&st);
+        char buf[1024]{};
+        const int len = std::snprintf(
+            buf, sizeof(buf),
+            "[%02u:%02u:%02u.%03u] CRASH #%u tid=%lu code=0x%08lX rip=0x%llX mod=\"%s\"+0x%llX "
+            "rcx=0x%llX rdx=0x%llX r8=0x%llX r9=0x%llX rax=0x%llX rsp=0x%llX info0=0x%llX info1=0x%llX\r\n",
+            st.wHour, st.wMinute, st.wSecond, st.wMilliseconds,
+            entryIdx + 1u, static_cast<unsigned long>(::GetCurrentThreadId()),
+            static_cast<unsigned long>(code),
+            static_cast<unsigned long long>(rip), modA, static_cast<unsigned long long>(rva),
+            static_cast<unsigned long long>(rcx), static_cast<unsigned long long>(rdx),
+            static_cast<unsigned long long>(r8), static_cast<unsigned long long>(r9),
+            static_cast<unsigned long long>(rax), static_cast<unsigned long long>(rsp),
+            static_cast<unsigned long long>(info0), static_cast<unsigned long long>(info1)
+        );
+        if (len > 0) {
+            DWORD wr = 0u;
+            ::WriteFile(hFile, buf, static_cast<DWORD>(len), &wr, nullptr);
+            ::FlushFileBuffers(hFile);
         }
+        ::CloseHandle(hFile);
     }
     return EXCEPTION_CONTINUE_SEARCH;
 }
@@ -237,14 +306,14 @@ bool LoadHostOffsets() {
         if (!txt.empty()) { usedPath = p; break; }
     }
     if (txt.empty()) {
-        LogFmt("WARN", "[HostOffsets] offsets.json not found near %ls; PE=%s", g_DllDir.c_str(), g_Off.peKey.c_str());
+        HostLogFmt("WARN", "[HostOffsets] offsets.json not found near %ls; PE=%s", g_DllDir.c_str(), g_Off.peKey.c_str());
         return false;
     }
 
     const std::string peNeedle = "\"" + g_Off.peKey + "\"";
     const size_t pePos = txt.find(peNeedle);
     if (pePos == std::string::npos) {
-        LogFmt("WARN", "[HostOffsets] PE key %s not present in %ls", g_Off.peKey.c_str(), usedPath.c_str());
+        HostLogFmt("WARN", "[HostOffsets] PE key %s not present in %ls", g_Off.peKey.c_str(), usedPath.c_str());
         return false;
     }
     const size_t braceStart = txt.find('{', pePos + peNeedle.size());
@@ -284,15 +353,16 @@ bool LoadHostOffsets() {
     ParseU32Field(blk, "biomeNameOffset", g_Off.biomeNameOffset);
 
     g_Off.verified = (g_Off.rvaOwGenCtor != 0u && g_Off.rvaOwGenDtor != 0u && g_Off.rvaOwGenPrelimSurf != 0u);
-    LogFmt("INFO", "[HostOffsets] PE=%s verified=%d (owGenCtor=0x%llX owGenDtor=0x%llX prelimSurf=0x%llX) from %ls",
-           g_Off.peKey.c_str(), g_Off.verified ? 1 : 0,
-           static_cast<unsigned long long>(g_Off.rvaOwGenCtor),
-           static_cast<unsigned long long>(g_Off.rvaOwGenDtor),
-           static_cast<unsigned long long>(g_Off.rvaOwGenPrelimSurf),
-           usedPath.c_str());
+    HostLogFmt("INFO", "[HostOffsets] PE=%s verified=%d (owGenCtor=0x%llX owGenDtor=0x%llX prelimSurf=0x%llX) from %ls",
+               g_Off.peKey.c_str(), g_Off.verified ? 1 : 0,
+               static_cast<unsigned long long>(g_Off.rvaOwGenCtor),
+               static_cast<unsigned long long>(g_Off.rvaOwGenDtor),
+               static_cast<unsigned long long>(g_Off.rvaOwGenPrelimSurf),
+               usedPath.c_str());
     return g_Off.verified;
 }
 
+// Safely reads MSVC x64 _MD std::string (SSO: _Bx[16] at +0, _Mysize at +16, _Myres at +24)
 bool TryReadStdStringSafe(const void* stdStrPtr, char* outBuf, size_t outCap) noexcept {
     if (outBuf == nullptr || outCap == 0u) return false;
     outBuf[0] = '\0';
@@ -303,7 +373,7 @@ bool TryReadStdStringSafe(const void* stdStrPtr, char* outBuf, size_t outCap) no
         const size_t sz  = *reinterpret_cast<const size_t*>(base + 16u);
         const size_t res = *reinterpret_cast<const size_t*>(base + 24u);
         bool ok = false;
-        if (sz > 0u && sz < 4096u && res >= sz && res < 65536u) {
+        if (sz > 0u && sz < 1024u && res >= sz && res < 65536u && ((res == 15u) || (res >= 16u))) {
             const char* chars = (res >= 16u)
                 ? *reinterpret_cast<const char* const*>(base)
                 : reinterpret_cast<const char*>(base);
@@ -346,82 +416,49 @@ const void* TryQueryBiomeSourceSafe(const void* owGen) noexcept {
     }
 }
 
-void* __fastcall DetourOwGenCtor(void* self, void* dim, uint64_t seed, void* biomeReg) {
-    void* ret = g_OrigOwGenCtor(self, dim, seed, biomeReg);
-    if (ret != nullptr && !IsProcessTerminating()) {
-        const void* bs = TryQueryBiomeSourceSafe(ret);
-        void* lvl = nullptr;
-        if (IsReadableUserMemory(dim, g_Off.dimLevel + 8u)) {
-            __try {
-                ++g_HostSehProbeDepth;
-                lvl = *reinterpret_cast<void* const*>(static_cast<const uint8_t*>(dim) + g_Off.dimLevel);
-                --g_HostSehProbeDepth;
-            } __except (EXCEPTION_EXECUTE_HANDLER) {
-                --g_HostSehProbeDepth;
-                lvl = nullptr;
-            }
-        }
-        ::AcquireSRWLockExclusive(&g_GenLock);
-        g_OwGenPtr       = ret;
-        g_OwBiomeSrcPtr  = bs;
-        g_ServerLevelPtr = lvl;
-        ::ReleaseSRWLockExclusive(&g_GenLock);
-        g_WorldEpoch.fetch_add(1ull, std::memory_order_acq_rel);
-        LogFmt("INFO", "[HostWorldGen] Captured OverworldGeneratorMultinoise=%p dim=%p level=%p biomeSrc=%p seed=%lld",
-               ret, dim, lvl, bs, static_cast<long long>(seed));
-    }
-    return ret;
-}
-
-void* __fastcall DetourOwGenDtor(void* self, uint32_t flags) {
-    bool cleared = false;
-    ::AcquireSRWLockExclusive(&g_GenLock);
-    if (g_OwGenPtr == self) {
-        g_OwGenPtr       = nullptr;
-        g_OwBiomeSrcPtr  = nullptr;
-        g_ServerLevelPtr = nullptr;
-        cleared = true;
-    }
-    ::ReleaseSRWLockExclusive(&g_GenLock);
-    if (cleared) {
-        g_WorldEpoch.fetch_add(1ull, std::memory_order_acq_rel);
-        LogFmt("INFO", "[HostWorldGen] Released OverworldGeneratorMultinoise=%p (epoch=%llu)",
-               self, static_cast<unsigned long long>(g_WorldEpoch.load(std::memory_order_relaxed)));
-    }
-    return g_OrigOwGenDtor(self, flags);
-}
-
-// Verified ABI: ILevel::vtbl[136] getLevelSeed64(out*), ILevel::vtbl[174] getLevelData(), LevelData fields
-bool TryExtractLevelMetadataSafe(void* levelPtr, int32_t dimId, BedrockHostWorldMetaV1& out) noexcept {
+// MUST ONLY BE CALLED SYNCHRONOUSLY ON THE OWNER THREAD (DetourOwGenCtor or NotifyActiveDimension)
+// while levelPtr is guaranteed live on the call stack — NEVER from background worker threads!
+bool TryExtractLevelMetadataSync(void* levelPtr, int32_t dimId, bool hasOwGen, BedrockHostWorldMetaV1& out) noexcept {
+    out = {};
+    out.structSize    = sizeof(BedrockHostWorldMetaV1);
+    out.abiVersion    = BEDROCK_HOST_API_ABI_V1;
+    out.generatorType = -1;
+    out.dimensionId   = dimId;
+    out.isLocalServer = hasOwGen ? 1u : 0u;
     if (!IsReadableUserMemory(levelPtr, 16u, 7u)) return false;
+
     __try {
         ++g_HostSehProbeDepth;
         void* const* lvlVtbl = *reinterpret_cast<void* const* const*>(levelPtr);
-        if (!IsReadableUserMemory(lvlVtbl, (g_Off.levelGetLevelDataVidx + 1u) * 8u, 7u)) {
+        // Validate vtable pointer lies inside Minecraft.Windows.exe image before indirect calls!
+        const uintptr_t vtAddr = reinterpret_cast<uintptr_t>(lvlVtbl);
+        if (vtAddr < g_Off.moduleBase || (vtAddr - g_Off.moduleBase) > 0x15000000ull || (vtAddr & 7u) != 0u ||
+            !IsReadableUserMemory(lvlVtbl, (g_Off.levelGetLevelDataVidx + 1u) * 8u, 7u)) {
             --g_HostSehProbeDepth;
             return false;
         }
 
         // 1. 64-bit LevelSeed64 via verified ILevel::vtbl[136] (+0x440)
         using FnGetSeed64 = uint64_t* (__fastcall*)(const void*, uint64_t*);
-        if (auto fnSeed = reinterpret_cast<FnGetSeed64>(lvlVtbl[g_Off.levelGetSeed64Vidx]); fnSeed != nullptr) {
+        const uintptr_t fnSeedAddr = reinterpret_cast<uintptr_t>(lvlVtbl[g_Off.levelGetSeed64Vidx]);
+        if (fnSeedAddr > g_Off.moduleBase && (fnSeedAddr - g_Off.moduleBase) < 0x11000000ull) {
             uint64_t seedOut = 0ull;
-            fnSeed(levelPtr, &seedOut);
+            reinterpret_cast<FnGetSeed64>(fnSeedAddr)(levelPtr, &seedOut);
             out.randomSeed = static_cast<int64_t>(seedOut);
         }
 
         // 2. LevelData* via verified ILevel::vtbl[174] (+0x570)
         using FnGetLevelData = void* (__fastcall*)(void*);
         void* ld = nullptr;
-        if (auto fnLd = reinterpret_cast<FnGetLevelData>(lvlVtbl[g_Off.levelGetLevelDataVidx]); fnLd != nullptr) {
-            ld = fnLd(levelPtr);
+        const uintptr_t fnLdAddr = reinterpret_cast<uintptr_t>(lvlVtbl[g_Off.levelGetLevelDataVidx]);
+        if (fnLdAddr > g_Off.moduleBase && (fnLdAddr - g_Off.moduleBase) < 0x11000000ull) {
+            ld = reinterpret_cast<FnGetLevelData>(fnLdAddr)(levelPtr);
         }
 
         if (IsReadableUserMemory(ld, g_Off.levelDataFastGenFlag + 4u)) {
             const auto* ldBytes = static_cast<const uint8_t*>(ld);
             TryReadStdStringSafe(ldBytes + g_Off.levelDataLevelName, out.levelName, sizeof(out.levelName));
 
-            // GeneratorType: fast cache at +0x634/+0x630, fallback to LevelData::_getValue(sGeneratorKey)
             if (ldBytes[g_Off.levelDataFastGenFlag] == 1u) {
                 out.generatorType = *reinterpret_cast<const int32_t*>(ldBytes + g_Off.levelDataFastGenVal);
             } else if (g_Off.rvaLevelDataGetValue != 0u && g_Off.rvaGenKey != 0u) {
@@ -434,7 +471,6 @@ bool TryExtractLevelMetadataSafe(void* levelPtr, int32_t dimId, BedrockHostWorld
                 }
             }
 
-            // SpawnPos: LevelData::_getValue(sSpawnPosKey), type tag 6 at +0x20 -> int32_t[3]
             if (g_Off.rvaLevelDataGetValue != 0u && g_Off.rvaSpawnKey != 0u) {
                 using FnGetValue = const uint8_t* (__fastcall*)(const void*, const void*);
                 auto fnGetVal = reinterpret_cast<FnGetValue>(g_Off.moduleBase + g_Off.rvaLevelDataGetValue);
@@ -447,13 +483,95 @@ bool TryExtractLevelMetadataSafe(void* levelPtr, int32_t dimId, BedrockHostWorld
                 }
             }
         }
-        out.dimensionId = dimId;
+
+        if (hasOwGen && (out.generatorType == 1 || out.generatorType < 0)) {
+            out.hasGeneratorSampler |= BEDROCK_HOST_SAMPLER_OVERWORLD;
+        }
+        if (out.generatorType == 2) {
+            out.hasGeneratorSampler |= BEDROCK_HOST_SAMPLER_FLAT;
+        }
         --g_HostSehProbeDepth;
         return true;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         --g_HostSehProbeDepth;
         return false;
     }
+}
+
+void* TryReadPtrAtSafe(const void* base, uint32_t offset) noexcept {
+    if (!IsReadableUserMemory(base, offset + 8u)) return nullptr;
+    __try {
+        ++g_HostSehProbeDepth;
+        void* p = *reinterpret_cast<void* const*>(static_cast<const uint8_t*>(base) + offset);
+        --g_HostSehProbeDepth;
+        return p;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        --g_HostSehProbeDepth;
+        return nullptr;
+    }
+}
+
+void* __fastcall DetourOwGenCtor(void* self, void* dim, uint64_t seed, void* biomeReg) {
+    void* ret = g_OrigOwGenCtor(self, dim, seed, biomeReg);
+    if (ret != nullptr && !IsProcessTerminating()) {
+        const void* bs = TryQueryBiomeSourceSafe(ret);
+        void* lvl = TryReadPtrAtSafe(dim, g_Off.dimLevel);
+
+        // Extract immutable world metadata synchronously RIGHT NOW while server ILevel* is 100% live!
+        BedrockHostWorldMetaV1 meta{};
+        const bool gotMeta = (lvl != nullptr) && TryExtractLevelMetadataSync(lvl, 0, true, meta);
+        if (!gotMeta) {
+            meta.structSize          = sizeof(meta);
+            meta.abiVersion          = BEDROCK_HOST_API_ABI_V1;
+            meta.randomSeed          = static_cast<int64_t>(seed);
+            meta.generatorType       = 1;
+            meta.dimensionId         = 0;
+            meta.isLocalServer       = 1u;
+            meta.hasGeneratorSampler = BEDROCK_HOST_SAMPLER_OVERWORLD;
+        } else if (meta.randomSeed == 0ll) {
+            meta.randomSeed = static_cast<int64_t>(seed);
+        }
+
+        ::AcquireSRWLockExclusive(&g_GenLock);
+        g_OwGenPtr          = ret;
+        g_OwBiomeSrcPtr     = bs;
+        g_LoggedSampleEpoch = 0ull;
+        ::ReleaseSRWLockExclusive(&g_GenLock);
+
+        {
+            std::lock_guard<std::mutex> lk(g_MetaCacheMutex);
+            g_CachedMeta    = meta;
+            g_HasCachedMeta = true;
+        }
+        g_WorldEpoch.fetch_add(1ull, std::memory_order_acq_rel);
+        HostLogFmt("INFO", "[HostWorldGen] Captured OverworldGeneratorMultinoise=%p dim=%p biomeSrc=%p world=\"%s\" seed=%lld gen=%d samplerMask=0x%X",
+                   ret, dim, bs, meta.levelName, static_cast<long long>(meta.randomSeed),
+                   meta.generatorType, meta.hasGeneratorSampler);
+    }
+    return ret;
+}
+
+void* __fastcall DetourOwGenDtor(void* self, uint32_t flags) {
+    bool cleared = false;
+    ::AcquireSRWLockExclusive(&g_GenLock);
+    if (g_OwGenPtr == self) {
+        g_OwGenPtr          = nullptr;
+        g_OwBiomeSrcPtr     = nullptr;
+        g_LoggedSampleEpoch = 0ull;
+        cleared = true;
+    }
+    ::ReleaseSRWLockExclusive(&g_GenLock);
+    if (cleared) {
+        {
+            std::lock_guard<std::mutex> lk(g_MetaCacheMutex);
+            g_CachedMeta.hasGeneratorSampler &= ~BEDROCK_HOST_SAMPLER_OVERWORLD;
+            g_CachedMeta.isLocalServer = 0u;
+        }
+        g_WorldEpoch.fetch_add(1ull, std::memory_order_acq_rel);
+        HostLogFmt("INFO", "[HostWorldGen] Released OverworldGeneratorMultinoise=%p (epoch=%llu)",
+                   self, static_cast<unsigned long long>(g_WorldEpoch.load(std::memory_order_relaxed)));
+    }
+    return g_OrigOwGenDtor(self, flags);
 }
 
 void ClassifyBiomeSurface(
@@ -474,11 +592,11 @@ void ClassifyBiomeSurface(
             return;
         }
         outClass = BEDROCK_SURFACE_WATER;
-        if (has("warm_ocean"))          outRgb24 = 0x2898C4u;
-        else if (has("lukewarm_ocean")) outRgb24 = 0x2A80B8u;
-        else if (has("cold_ocean"))     outRgb24 = 0x224688u;
+        if (has("warm_ocean"))                    outRgb24 = 0x2898C4u;
+        else if (has("lukewarm_ocean"))           outRgb24 = 0x2A80B8u;
+        else if (has("cold_ocean"))               outRgb24 = 0x224688u;
         else if (has("swamp") || has("mangrove")) outRgb24 = 0x4A6B52u;
-        else                            outRgb24 = 0x2B5EA8u;
+        else                                      outRgb24 = 0x2B5EA8u;
         return;
     }
 
@@ -529,23 +647,20 @@ void ClassifyBiomeSurface(
         return;
     }
 
-    // Grass biomes with accurate Minecraft biome grass colors
     outClass = BEDROCK_SURFACE_GRASS;
-    if (has("savanna"))                                outRgb24 = 0xA8A452u;
-    else if (has("jungle") || has("bamboo"))           outRgb24 = 0x4EAD35u;
-    else if (has("swamp"))                             outRgb24 = 0x56683Au;
-    else if (has("taiga") || has("spruce"))            outRgb24 = 0x668D60u;
-    else if (has("birch"))                             outRgb24 = 0x76A454u;
-    else if (has("dark_forest") || has("roofed"))      outRgb24 = 0x487638u;
-    else if (has("cherry"))                            outRgb24 = 0x98B85Cu;
-    else if (has("pale_garden"))                       outRgb24 = 0x72786Au;
-    else if (has("meadow"))                            outRgb24 = 0x6AA65Au;
-    else if (has("forest"))                            outRgb24 = 0x68A248u;
-    else                                               outRgb24 = 0x79AE4Eu; // plains / riverbanks
+    if (has("savanna"))                           outRgb24 = 0xA8A452u;
+    else if (has("jungle") || has("bamboo"))      outRgb24 = 0x4EAD35u;
+    else if (has("swamp"))                        outRgb24 = 0x56683Au;
+    else if (has("taiga") || has("spruce"))       outRgb24 = 0x668D60u;
+    else if (has("birch"))                        outRgb24 = 0x76A454u;
+    else if (has("dark_forest") || has("roofed")) outRgb24 = 0x487638u;
+    else if (has("cherry"))                       outRgb24 = 0x98B85Cu;
+    else if (has("pale_garden"))                  outRgb24 = 0x72786Au;
+    else if (has("meadow"))                       outRgb24 = 0x6AA65Au;
+    else if (has("forest"))                       outRgb24 = 0x68A248u;
+    else                                          outRgb24 = 0x79AE4Eu;
 }
 
-// Verified ABI: OverworldGeneratorMultinoise::getPreliminarySurfaceLevel(owGen + 0x70, &opt, packedDivPos4)
-// + MultinoiseBiomeSource::getBiome(biomeSrc, &opts)
 struct StdOptionalShort {
     int16_t value;
     uint8_t hasValue;
@@ -560,26 +675,25 @@ struct GetBiomeOptionsRaw {
     uint32_t pad[5];
 };
 
-bool SampleOverworldPointSafe(
-    const void*  owGen,
-    const void*  biomeSrc,
-    int32_t      wx,
-    int32_t      wz,
-    BedrockHostTerrainSampleV1& outSample
+bool SampleOverworldQuartSafe(
+    const void*                 owGen,
+    const void*                 biomeSrc,
+    int32_t                     qx,
+    int32_t                     qz,
+    BedrockHostTerrainSampleV1& outSample,
+    char*                       outBiomeName,
+    size_t                      outBiomeNameCap
 ) noexcept {
     outSample = {};
+    if (outBiomeName != nullptr && outBiomeNameCap > 0u) outBiomeName[0] = '\0';
     if (owGen == nullptr) return false;
     __try {
         ++g_HostSehProbeDepth;
-        // CRITICAL VERIFIED MULTIPLE-INHERITANCE ADJUSTMENT:
-        // IPreliminarySurfaceProvider sub-object is at owGen + 0x70 (112 bytes)!
         const uint8_t* prelimSubobj = static_cast<const uint8_t*>(owGen) + g_Off.owGenPrelimSubobjOffset;
         void* const* secVtbl = *reinterpret_cast<void* const* const*>(prelimSubobj);
         using FnPrelimSurf = StdOptionalShort* (__fastcall*)(const void*, StdOptionalShort*, uint64_t);
         auto fnSurf = reinterpret_cast<FnPrelimSurf>(secVtbl[g_Off.owGenPrelimSurfVidx]);
 
-        const int32_t qx = wx >> 2;
-        const int32_t qz = wz >> 2;
         const uint64_t packedDiv4 =
             (static_cast<uint64_t>(static_cast<uint32_t>(qz)) << 32u) |
             static_cast<uint64_t>(static_cast<uint32_t>(qx));
@@ -602,16 +716,21 @@ bool SampleOverworldPointSafe(
             auto fnBiome = reinterpret_cast<FnGetBiome>(bsVtbl[g_Off.biomeSourceGetBiomeVidx]);
             if (fnBiome != nullptr) {
                 GetBiomeOptionsRaw opts{};
-                opts.x = wx;
+                opts.x = qx * 4 + 2;
                 opts.y = std::max<int32_t>(surfY, seaY);
-                opts.z = wz;
+                opts.z = qz * 4 + 2;
                 const void* biome = fnBiome(biomeSrc, &opts);
                 if (IsReadableUserMemory(biome, g_Off.biomeNameOffset + 32u)) {
                     const auto* bb = static_cast<const uint8_t*>(biome);
                     biomeId = *reinterpret_cast<const uint16_t*>(bb + g_Off.biomeIdOffset);
+                    // Verified: Biome+0x190 is HashedString::mStrHash, Biome+0x198 (+408) is direct std::string mName
                     TryReadStdStringSafe(bb + g_Off.biomeNameOffset, biomeNameBuf, sizeof(biomeNameBuf));
                 }
             }
+        }
+
+        if (outBiomeName != nullptr && outBiomeNameCap > 0u && biomeNameBuf[0] != '\0') {
+            std::snprintf(outBiomeName, outBiomeNameCap, "%s", biomeNameBuf);
         }
 
         uint8_t surfClass = BEDROCK_SURFACE_GRASS;
@@ -634,7 +753,6 @@ bool SampleOverworldPointSafe(
 }
 
 void ParseFlatSurfaceSummary(const char* flatJson, int16_t& outSurfY, uint8_t& outClass, uint32_t& outRgb) noexcept {
-    // Classic Bedrock superflat defaults: Y=-64 bedrock(1), dirt(2), grass(1) -> surface top Y=-60
     outSurfY = -60;
     outClass = BEDROCK_SURFACE_GRASS;
     outRgb   = 0x79AE4Eu;
@@ -658,11 +776,9 @@ void ParseFlatSurfaceSummary(const char* flatJson, int16_t& outSurfY, uint8_t& o
                 cnt = std::max(1, std::atoi(flatJson + col + 1u));
             }
         }
+        yTop += cnt;
         if (bname.find("air") == std::string_view::npos) {
-            yTop += cnt;
             lastBlock.assign(bname.data(), bname.size());
-        } else {
-            yTop += cnt;
         }
         pos = q1 + 1u;
     }
@@ -689,49 +805,20 @@ uint64_t Api_GetWorldEpoch(void) {
     return g_WorldEpoch.load(std::memory_order_acquire);
 }
 
+// Lock-safe POD read ONLY — ZERO virtual calls on ILevel* from worker threads!
 int32_t Api_GetWorldMetadata(BedrockHostWorldMetaV1* outMeta) {
     if (outMeta == nullptr || outMeta->structSize < sizeof(BedrockHostWorldMetaV1)) return 0;
-    BedrockHostWorldMetaV1 meta{};
-    meta.structSize    = sizeof(BedrockHostWorldMetaV1);
-    meta.abiVersion    = BEDROCK_HOST_API_ABI_V1;
-    meta.generatorType = -1;
-    meta.dimensionId   = g_ActiveDimId.load(std::memory_order_acquire);
-
-    void* lvl = nullptr;
-    bool  hasOwGen = false;
-    ::AcquireSRWLockShared(&g_GenLock);
-    hasOwGen = (g_OwGenPtr != nullptr);
-    lvl = (g_ServerLevelPtr != nullptr) ? g_ServerLevelPtr : g_ClientLevelPtr;
-    ::ReleaseSRWLockShared(&g_GenLock);
-
-    if (lvl == nullptr) {
-        std::lock_guard<std::mutex> lk(g_MetaCacheMutex);
-        if (g_HasCachedMeta) {
-            *outMeta = g_CachedMeta;
-            return 1;
-        }
-        *outMeta = meta;
+    std::lock_guard<std::mutex> lk(g_MetaCacheMutex);
+    if (!g_HasCachedMeta) {
+        *outMeta = {};
+        outMeta->structSize    = sizeof(BedrockHostWorldMetaV1);
+        outMeta->abiVersion    = BEDROCK_HOST_API_ABI_V1;
+        outMeta->generatorType = -1;
+        outMeta->dimensionId   = g_ActiveDimId.load(std::memory_order_acquire);
         return 0;
     }
-
-    if (!TryExtractLevelMetadataSafe(lvl, meta.dimensionId, meta)) {
-        *outMeta = meta;
-        return 0;
-    }
-    meta.isLocalServer = hasOwGen ? 1u : 0u;
-    if (hasOwGen && (meta.generatorType == 1 || meta.generatorType < 0)) {
-        meta.hasGeneratorSampler |= BEDROCK_HOST_SAMPLER_OVERWORLD;
-    }
-    if (meta.generatorType == 2) {
-        meta.hasGeneratorSampler |= BEDROCK_HOST_SAMPLER_FLAT;
-    }
-
-    {
-        std::lock_guard<std::mutex> lk(g_MetaCacheMutex);
-        g_CachedMeta    = meta;
-        g_HasCachedMeta = true;
-    }
-    *outMeta = meta;
+    *outMeta = g_CachedMeta;
+    outMeta->dimensionId = g_ActiveDimId.load(std::memory_order_acquire);
     return 1;
 }
 
@@ -744,7 +831,7 @@ int32_t Api_SampleTerrainGrid(
     BedrockHostTerrainSampleV1* outSamples
 ) {
     if (outSamples == nullptr || gridDim == 0u || gridDim > 128u || stepBlocks == 0u) return 0;
-    if (dimId != 0) return 0; // Only Overworld & Flat verified in 1.26.7101.0
+    if (dimId != 0) return 0;
 
     BedrockHostWorldMetaV1 meta{};
     meta.structSize = sizeof(meta);
@@ -768,73 +855,163 @@ int32_t Api_SampleTerrainGrid(
         return 1;
     }
 
-    // 2. Real Mojang OverworldGeneratorMultinoise + MultinoiseBiomeSource path under shared SRWLOCK!
+    // 2. Real Mojang OverworldGeneratorMultinoise + MultinoiseBiomeSource path
+    // Deduplicate to unique 4-block biome quarts (qx = wx >> 2, qz = wz >> 2) — 16x fewer calls at DL0, 4x fewer at DL1!
+    const uint64_t startEpoch = g_WorldEpoch.load(std::memory_order_acquire);
     ::AcquireSRWLockShared(&g_GenLock);
-    const void* owGen = g_OwGenPtr;
+    const void* owGen    = g_OwGenPtr;
     const void* biomeSrc = g_OwBiomeSrcPtr;
     if (owGen == nullptr || !g_Off.verified) {
         ::ReleaseSRWLockShared(&g_GenLock);
         return 0;
     }
 
-    uint32_t validCount = 0u;
     const int32_t halfStep = static_cast<int32_t>(stepBlocks / 2u);
-    for (uint32_t gz = 0u; gz < gridDim; ++gz) {
-        const int32_t wz = originBlockZ + static_cast<int32_t>(gz * stepBlocks) + halfStep;
-        for (uint32_t gx = 0u; gx < gridDim; ++gx) {
-            const int32_t wx = originBlockX + static_cast<int32_t>(gx * stepBlocks) + halfStep;
-            BedrockHostTerrainSampleV1& dst = outSamples[gz * gridDim + gx];
-            if (SampleOverworldPointSafe(owGen, biomeSrc, wx, wz, dst)) {
-                ++validCount;
+    uint32_t validCount = 0u;
+    uint32_t quartEvals = 0u;
+    bool     gotFirstDiag = false;
+    int32_t  firstX = originBlockX, firstZ = originBlockZ;
+    int16_t  firstSurfY = 0;
+    char     firstBiomeName[96]{};
+
+    if (stepBlocks < 4u) {
+        // Quart-deduplicated sampling for DL0 (step=1 -> 16x16=256 quarts) and DL1 (step=2 -> 32x32=1024 quarts)
+        const int32_t minQx = (originBlockX + halfStep) >> 2;
+        const int32_t minQz = (originBlockZ + halfStep) >> 2;
+        const int32_t maxQx = (originBlockX + static_cast<int32_t>((gridDim - 1u) * stepBlocks) + halfStep) >> 2;
+        const int32_t maxQz = (originBlockZ + static_cast<int32_t>((gridDim - 1u) * stepBlocks) + halfStep) >> 2;
+        const uint32_t qW   = static_cast<uint32_t>(std::max<int32_t>(1, maxQx - minQx + 1));
+        const uint32_t qH   = static_cast<uint32_t>(std::max<int32_t>(1, maxQz - minQz + 1));
+
+        std::vector<BedrockHostTerrainSampleV1> qCache(static_cast<size_t>(qW) * static_cast<size_t>(qH));
+        for (uint32_t qzi = 0u; qzi < qH; ++qzi) {
+            if (g_WorldEpoch.load(std::memory_order_acquire) != startEpoch) break;
+            for (uint32_t qxi = 0u; qxi < qW; ++qxi) {
+                BedrockHostTerrainSampleV1 qs{};
+                char bName[96]{};
+                const int32_t qx = minQx + static_cast<int32_t>(qxi);
+                const int32_t qz = minQz + static_cast<int32_t>(qzi);
+                if (SampleOverworldQuartSafe(owGen, biomeSrc, qx, qz, qs, !gotFirstDiag ? bName : nullptr, sizeof(bName))) {
+                    qCache[static_cast<size_t>(qzi) * qW + qxi] = qs;
+                    if (!gotFirstDiag) {
+                        gotFirstDiag = true;
+                        firstX = qx * 4; firstZ = qz * 4; firstSurfY = qs.surfaceY;
+                        std::snprintf(firstBiomeName, sizeof(firstBiomeName), "%s", bName);
+                    }
+                }
+                if ((++quartEvals & 31u) == 0u) {
+                    ::SwitchToThread();
+                }
+            }
+        }
+        for (uint32_t gz = 0u; gz < gridDim; ++gz) {
+            const int32_t qz  = (originBlockZ + static_cast<int32_t>(gz * stepBlocks) + halfStep) >> 2;
+            const uint32_t qzi = static_cast<uint32_t>(std::clamp<int32_t>(qz - minQz, 0, static_cast<int32_t>(qH) - 1));
+            for (uint32_t gx = 0u; gx < gridDim; ++gx) {
+                const int32_t qx  = (originBlockX + static_cast<int32_t>(gx * stepBlocks) + halfStep) >> 2;
+                const uint32_t qxi = static_cast<uint32_t>(std::clamp<int32_t>(qx - minQx, 0, static_cast<int32_t>(qW) - 1));
+                const auto& qs = qCache[static_cast<size_t>(qzi) * qW + qxi];
+                outSamples[gz * gridDim + gx] = qs;
+                if ((qs.flags & BEDROCK_SAMPLE_FLAG_VALID) != 0u) ++validCount;
+            }
+        }
+    } else {
+        // stepBlocks >= 4 (DL2..DL5): every grid cell maps to a distinct quart; yield every 32 samples
+        for (uint32_t gz = 0u; gz < gridDim; ++gz) {
+            if (g_WorldEpoch.load(std::memory_order_acquire) != startEpoch) break;
+            const int32_t wz = originBlockZ + static_cast<int32_t>(gz * stepBlocks) + halfStep;
+            const int32_t qz = wz >> 2;
+            for (uint32_t gx = 0u; gx < gridDim; ++gx) {
+                const int32_t wx = originBlockX + static_cast<int32_t>(gx * stepBlocks) + halfStep;
+                const int32_t qx = wx >> 2;
+                BedrockHostTerrainSampleV1& dst = outSamples[gz * gridDim + gx];
+                char bName[96]{};
+                if (SampleOverworldQuartSafe(owGen, biomeSrc, qx, qz, dst, !gotFirstDiag ? bName : nullptr, sizeof(bName))) {
+                    ++validCount;
+                    if (!gotFirstDiag) {
+                        gotFirstDiag = true;
+                        firstX = wx; firstZ = wz; firstSurfY = dst.surfaceY;
+                        std::snprintf(firstBiomeName, sizeof(firstBiomeName), "%s", bName);
+                    }
+                }
+                if ((++quartEvals & 31u) == 0u) {
+                    ::SwitchToThread();
+                }
             }
         }
     }
+
+    const bool logFirst = (validCount > 0u && g_LoggedSampleEpoch != startEpoch);
+    if (logFirst) g_LoggedSampleEpoch = startEpoch;
     ::ReleaseSRWLockShared(&g_GenLock);
+
+    if (logFirst) {
+        HostLogFmt("INFO", "[HostWorldGen] SampleGrid OK: first=(%d,%d) surfY=%d biome=\"%s\" valid=%u/%u (step=%u quarts=%u)",
+                   firstX, firstZ, static_cast<int>(firstSurfY),
+                   firstBiomeName[0] ? firstBiomeName : "<unnamed>",
+                   validCount, gridDim * gridDim, stepBlocks, quartEvals);
+    }
     return (validCount > 0u) ? 1 : 0;
 }
 
-void Api_NotifyActiveDimension(void* dimPtr, void* levelPtr, int32_t dimId) {
-    bool changed = false;
-    ::AcquireSRWLockExclusive(&g_GenLock);
-    if (g_ClientDimPtr != dimPtr || g_ClientLevelPtr != levelPtr) {
-        g_ClientDimPtr   = dimPtr;
-        g_ClientLevelPtr = levelPtr;
-        changed = true;
-    }
-    ::ReleaseSRWLockExclusive(&g_GenLock);
-
+void Api_NotifyActiveDimension(void* /*dimPtr*/, void* levelPtr, int32_t dimId) {
     const int32_t prevDim = g_ActiveDimId.exchange(dimId, std::memory_order_acq_rel);
     const bool wasActive  = g_WorldActive.exchange(true, std::memory_order_acq_rel);
-    if (changed || !wasActive || (prevDim != -1 && prevDim != dimId)) {
-        g_WorldEpoch.fetch_add(1ull, std::memory_order_acq_rel);
-        {
-            std::lock_guard<std::mutex> lk(g_MetaCacheMutex);
-            g_HasCachedMeta = false;
-        }
+
+    bool needExtract = (!wasActive || (prevDim != -1 && prevDim != dimId));
+    {
+        std::lock_guard<std::mutex> lk(g_MetaCacheMutex);
+        if (!g_HasCachedMeta || g_CachedMeta.levelName[0] == '\0') needExtract = true;
+    }
+
+    if (needExtract && levelPtr != nullptr) {
+        bool hasOwGen = false;
+        ::AcquireSRWLockShared(&g_GenLock);
+        hasOwGen = (g_OwGenPtr != nullptr);
+        ::ReleaseSRWLockShared(&g_GenLock);
+
         BedrockHostWorldMetaV1 meta{};
-        meta.structSize = sizeof(meta);
-        if (Api_GetWorldMetadata(&meta) != 0) {
-            LogFmt("INFO", "[HostWorld] Active world=\"%s\" seed=%lld gen=%d dim=%d samplerMask=0x%X localSrv=%u",
-                   meta.levelName, static_cast<long long>(meta.randomSeed), meta.generatorType,
-                   meta.dimensionId, meta.hasGeneratorSampler, meta.isLocalServer);
+        if (TryExtractLevelMetadataSync(levelPtr, dimId, hasOwGen, meta)) {
+            std::lock_guard<std::mutex> lk(g_MetaCacheMutex);
+            // Preserve local server seed/sampler if already captured from server Dimension
+            if (g_HasCachedMeta && g_CachedMeta.isLocalServer != 0u) {
+                if (meta.randomSeed == 0ll) meta.randomSeed = g_CachedMeta.randomSeed;
+                meta.hasGeneratorSampler |= g_CachedMeta.hasGeneratorSampler;
+                meta.isLocalServer = 1u;
+            }
+            g_CachedMeta    = meta;
+            g_HasCachedMeta = true;
+            HostLogFmt("INFO", "[HostWorld] Active world=\"%s\" seed=%lld gen=%d dim=%d samplerMask=0x%X localSrv=%u",
+                       meta.levelName, static_cast<long long>(meta.randomSeed), meta.generatorType,
+                       meta.dimensionId, meta.hasGeneratorSampler, meta.isLocalServer);
         }
+    }
+    if (!wasActive || (prevDim != -1 && prevDim != dimId)) {
+        g_WorldEpoch.fetch_add(1ull, std::memory_order_acq_rel);
     }
 }
 
 void Api_NotifyWorldReset(int32_t newDimId) {
-    ::AcquireSRWLockExclusive(&g_GenLock);
-    g_ClientDimPtr   = nullptr;
-    g_ClientLevelPtr = nullptr;
-    ::ReleaseSRWLockExclusive(&g_GenLock);
     g_ActiveDimId.store(newDimId, std::memory_order_release);
     if (newDimId < 0) {
         g_WorldActive.store(false, std::memory_order_release);
-    }
-    {
         std::lock_guard<std::mutex> lk(g_MetaCacheMutex);
         g_HasCachedMeta = false;
+        g_CachedMeta    = {};
     }
     g_WorldEpoch.fetch_add(1ull, std::memory_order_acq_rel);
+}
+
+void Api_LogMessage(const char* modTag, const char* level, const char* message) {
+    WriteUnifiedLog(modTag, level, message);
+}
+
+void Api_BeginSehProbe(void) {
+    ++g_HostSehProbeDepth;
+}
+
+void Api_EndSehProbe(void) {
+    if (g_HostSehProbeDepth > 0) --g_HostSehProbeDepth;
 }
 
 static const BedrockHostApiV1 g_HostApiTable = {
@@ -845,14 +1022,17 @@ static const BedrockHostApiV1 g_HostApiTable = {
     &Api_GetWorldMetadata,
     &Api_SampleTerrainGrid,
     &Api_NotifyActiveDimension,
-    &Api_NotifyWorldReset
+    &Api_NotifyWorldReset,
+    &Api_LogMessage,
+    &Api_BeginSehProbe,
+    &Api_EndSehProbe
 };
 
 DWORD WINAPI HostInitThread(LPVOID) {
     if (g_Initialized.exchange(true, std::memory_order_acq_rel)) return 0u;
     InitDirectories();
     g_VehHandle = ::AddVectoredExceptionHandler(1u, HostVehHandler);
-    LogFmt("INFO", "=== BedrockInjector.dll Host Runtime v1.1 starting (PID=%lu) ===", ::GetCurrentProcessId());
+    HostLogFmt("INFO", "=== BedrockInjector.dll Host Runtime v1.2 starting (PID=%lu) ===", ::GetCurrentProcessId());
 
     if (LoadHostOffsets() && g_Off.verified) {
         MH_Initialize();
@@ -860,20 +1040,20 @@ DWORD WINAPI HostInitThread(LPVOID) {
         void* dtorTarget = reinterpret_cast<void*>(g_Off.moduleBase + g_Off.rvaOwGenDtor);
         if (MH_CreateHook(ctorTarget, reinterpret_cast<void*>(&DetourOwGenCtor), reinterpret_cast<void**>(&g_OrigOwGenCtor)) == MH_OK &&
             MH_EnableHook(ctorTarget) == MH_OK) {
-            LogFmt("INFO", "[HostHooks] Hooked OverworldGeneratorMultinoise::ctor @ 0x%llX",
-                   static_cast<unsigned long long>(g_Off.rvaOwGenCtor));
+            HostLogFmt("INFO", "[HostHooks] Hooked OverworldGeneratorMultinoise::ctor @ 0x%llX",
+                       static_cast<unsigned long long>(g_Off.rvaOwGenCtor));
         } else {
-            LogFmt("WARN", "[HostHooks] Failed to hook OverworldGeneratorMultinoise::ctor");
+            HostLogFmt("WARN", "[HostHooks] Failed to hook OverworldGeneratorMultinoise::ctor");
         }
         if (MH_CreateHook(dtorTarget, reinterpret_cast<void*>(&DetourOwGenDtor), reinterpret_cast<void**>(&g_OrigOwGenDtor)) == MH_OK &&
             MH_EnableHook(dtorTarget) == MH_OK) {
-            LogFmt("INFO", "[HostHooks] Hooked OverworldGeneratorMultinoise::dtor @ 0x%llX",
-                   static_cast<unsigned long long>(g_Off.rvaOwGenDtor));
+            HostLogFmt("INFO", "[HostHooks] Hooked OverworldGeneratorMultinoise::dtor @ 0x%llX",
+                       static_cast<unsigned long long>(g_Off.rvaOwGenDtor));
         } else {
-            LogFmt("WARN", "[HostHooks] Failed to hook OverworldGeneratorMultinoise::dtor");
+            HostLogFmt("WARN", "[HostHooks] Failed to hook OverworldGeneratorMultinoise::dtor");
         }
     }
-    LogFmt("INFO", "=== BedrockInjector.dll Host Runtime ready (BedrockHostApiV1 exported) ===");
+    HostLogFmt("INFO", "=== BedrockInjector.dll Host Runtime ready (BedrockHostApiV1 + Unified Log/VEH active) ===");
     return 0u;
 }
 
@@ -896,6 +1076,10 @@ BOOL WINAPI DllMain(HINSTANCE hinst, DWORD reason, LPVOID reserved) {
             if (bedrockinjector::host::g_VehHandle != nullptr) {
                 ::RemoveVectoredExceptionHandler(bedrockinjector::host::g_VehHandle);
                 bedrockinjector::host::g_VehHandle = nullptr;
+            }
+            if (bedrockinjector::host::g_LogHandle != INVALID_HANDLE_VALUE) {
+                ::CloseHandle(bedrockinjector::host::g_LogHandle);
+                bedrockinjector::host::g_LogHandle = INVALID_HANDLE_VALUE;
             }
         }
     }

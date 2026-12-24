@@ -9,6 +9,7 @@
 
 #include "Manifest.h"
 
+#include <chrono>
 #include <cstdio>
 #include <cwchar>
 #include <filesystem>
@@ -79,6 +80,52 @@ std::filesystem::path GetExeDir() {
     wchar_t exePath[MAX_PATH]{};
     GetModuleFileNameW(nullptr, exePath, MAX_PATH);
     return std::filesystem::path(exePath).parent_path();
+}
+
+std::string WideToUtf8(const std::wstring& w) {
+    if (w.empty()) return {};
+    const int n = WideCharToMultiByte(CP_UTF8, 0, w.c_str(), static_cast<int>(w.size()), nullptr, 0, nullptr, nullptr);
+    if (n <= 0) return {};
+    std::string s(static_cast<size_t>(n), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, w.c_str(), static_cast<int>(w.size()), s.data(), n, nullptr, nullptr);
+    return s;
+}
+
+void AppendInjectorLog(const std::filesystem::path& logsDir, const char* level, const std::string& msg) {
+    std::error_code ec;
+    std::filesystem::create_directories(logsDir, ec);
+    const auto logPath = logsDir / L"bedrockinjector.log";
+    HANDLE hFile = CreateFileW(logPath.c_str(), FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                               nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (hFile == INVALID_HANDLE_VALUE) return;
+    SYSTEMTIME st{};
+    GetLocalTime(&st);
+    char hdr[96]{};
+    const int n = std::snprintf(hdr, sizeof(hdr), "[%02u:%02u:%02u.%03u] [INJECTOR] [%s] ",
+                                st.wHour, st.wMinute, st.wSecond, st.wMilliseconds,
+                                level ? level : "INFO");
+    DWORD wr = 0u;
+    if (n > 0) WriteFile(hFile, hdr, static_cast<DWORD>(n), &wr, nullptr);
+    if (!msg.empty()) WriteFile(hFile, msg.data(), static_cast<DWORD>(msg.size()), &wr, nullptr);
+    WriteFile(hFile, "\r\n", 2u, &wr, nullptr);
+    CloseHandle(hFile);
+}
+
+void MaybeRotateLogForStandaloneCli(const std::filesystem::path& logsDir) {
+    std::error_code ec;
+    std::filesystem::create_directories(logsDir, ec);
+    const auto logPath = logsDir / L"bedrockinjector.log";
+    bool freshFromLauncher = false;
+    if (std::filesystem::is_regular_file(logPath, ec)) {
+        const auto age = std::filesystem::file_time_type::clock::now() - std::filesystem::last_write_time(logPath, ec);
+        if (!ec && age < std::chrono::seconds(5)) freshFromLauncher = true;
+    }
+    if (!freshFromLauncher) {
+        HANDLE hTrunc = CreateFileW(logPath.c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                    nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (hTrunc != INVALID_HANDLE_VALUE) CloseHandle(hTrunc);
+        std::filesystem::remove(logsDir / L"bedrockinjector_crash.log", ec);
+    }
 }
 
 int InjectSingleDll(HANDLE hProc, LPTHREAD_START_ROUTINE loadLibW, const std::wstring& fullDllPath) {
@@ -171,6 +218,10 @@ int wmain(int argc, wchar_t** argv) {
     }
 
     const std::filesystem::path exeDir = GetExeDir();
+    const std::filesystem::path logsDir = exeDir / L"logs";
+    if (launchMode) {
+        MaybeRotateLogForStandaloneCli(logsDir);
+    }
     std::vector<std::wstring> resolvedDlls;
 
     auto resolveAndPush = [&](const std::filesystem::path& p) -> bool {
@@ -298,6 +349,12 @@ int wmain(int argc, wchar_t** argv) {
 
     std::wprintf(L"[BedrockInjector] Target PID=%lu, injecting %zu mod(s) in deterministic order...\n",
                  targetPid, resolvedDlls.size());
+    {
+        char buf[160]{};
+        std::snprintf(buf, sizeof(buf), "Target Minecraft.Windows.exe PID=%lu, injecting %zu DLL(s)",
+                      static_cast<unsigned long>(targetPid), resolvedDlls.size());
+        AppendInjectorLog(logsDir, "INFO", buf);
+    }
 
     HANDLE hProc = OpenProcess(
         PROCESS_CREATE_THREAD | PROCESS_QUERY_INFORMATION | PROCESS_VM_OPERATION | PROCESS_VM_WRITE | PROCESS_VM_READ,
@@ -321,6 +378,13 @@ int wmain(int argc, wchar_t** argv) {
     int finalRc = 0;
     for (size_t i = 0u; i < resolvedDlls.size(); ++i) {
         const int rc = InjectSingleDll(hProc, loadLibW, resolvedDlls[i]);
+        {
+            const std::string dllUtf8 = WideToUtf8(std::filesystem::path(resolvedDlls[i]).filename().wstring());
+            char buf[256]{};
+            std::snprintf(buf, sizeof(buf), "Inject [%zu/%zu] %s -> %s (rc=%d)",
+                          i + 1u, resolvedDlls.size(), dllUtf8.c_str(), (rc == 0 ? "OK" : "FAIL"), rc);
+            AppendInjectorLog(logsDir, rc == 0 ? "INFO" : "ERROR", buf);
+        }
         if (rc != 0) {
             finalRc = rc;
             break;

@@ -400,14 +400,48 @@ void ScanState() {
                     CheckAppContainerAcl(g_State.lodCacheDir);
 }
 
+void AppendUnifiedLog(const std::filesystem::path& logsDir, const char* tag, const char* level, const std::string& msg) {
+    const auto logPath = logsDir / L"bedrockinjector.log";
+    HANDLE hFile = CreateFileW(logPath.c_str(), FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                               nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (hFile == INVALID_HANDLE_VALUE) return;
+    SYSTEMTIME st{};
+    GetLocalTime(&st);
+    char hdr[96]{};
+    const int n = std::snprintf(hdr, sizeof(hdr), "[%02u:%02u:%02u.%03u] [%s] [%s] ",
+                                st.wHour, st.wMinute, st.wSecond, st.wMilliseconds,
+                                tag ? tag : "LAUNCHER", level ? level : "INFO");
+    DWORD wr = 0u;
+    if (n > 0) WriteFile(hFile, hdr, static_cast<DWORD>(n), &wr, nullptr);
+    if (!msg.empty()) WriteFile(hFile, msg.data(), static_cast<DWORD>(msg.size()), &wr, nullptr);
+    WriteFile(hFile, "\r\n", 2u, &wr, nullptr);
+    CloseHandle(hFile);
+}
+
+void ResetUnifiedLogs(const std::filesystem::path& logsDir) {
+    std::error_code ec;
+    const auto mainLog = logsDir / L"bedrockinjector.log";
+    HANDLE hTrunc = CreateFileW(mainLog.c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (hTrunc != INVALID_HANDLE_VALUE) CloseHandle(hTrunc);
+    std::filesystem::remove(logsDir / L"bedrockinjector_crash.log", ec);
+    std::filesystem::remove(logsDir / L"vibrantpt_crash.log", ec);
+    std::filesystem::remove(logsDir / L"bedrocklod_crash.log", ec);
+    std::filesystem::remove(logsDir / L"bedrockinjector_host.log", ec);
+}
+
 bool PollStartupHealth(std::wstring& outDiag) {
-    // Poll logs\vibrantpt_standalone.log, logs\bedrocklod.log, and logs\*_crash.log for up to 12 seconds
+    // Poll unified logs\bedrockinjector.log, logs\bedrockinjector_crash.log (+ standalone fallbacks) for up to 12 seconds
     const ULONGLONG t0 = GetTickCount64();
     bool vptOk = !g_State.enableVibrantPt;
     bool lodOk = !g_State.enableBedrockLod;
     std::error_code ec;
 
     while ((GetTickCount64() - t0) < 12000ull) {
+        if (std::filesystem::is_regular_file(g_State.logsDir / L"bedrockinjector_crash.log", ec)) {
+            outDiag = L"Mod crash detected! Check logs\\bedrockinjector_crash.log.";
+            return false;
+        }
         if (std::filesystem::is_regular_file(g_State.logsDir / L"vibrantpt_crash.log", ec)) {
             outDiag = L"VibrantPT crash detected! Check logs\\vibrantpt_crash.log.";
             return false;
@@ -416,16 +450,25 @@ bool PollStartupHealth(std::wstring& outDiag) {
             outDiag = L"BedrockLOD crash detected! Check logs\\bedrocklod_crash.log.";
             return false;
         }
+        const std::string unified = ReadUtf8File(g_State.logsDir / L"bedrockinjector.log");
         if (!vptOk) {
-            const std::string txt = ReadUtf8File(g_State.logsDir / L"vibrantpt_standalone.log");
-            if (txt.find("StandaloneInitThread") != std::string::npos || txt.find("VibrantPT") != std::string::npos) {
+            if (unified.find("[VPT]") != std::string::npos) {
                 vptOk = true;
+            } else {
+                const std::string txt = ReadUtf8File(g_State.logsDir / L"vibrantpt_standalone.log");
+                if (txt.find("StandaloneInitThread") != std::string::npos || txt.find("VibrantPT") != std::string::npos) {
+                    vptOk = true;
+                }
             }
         }
         if (!lodOk) {
-            const std::string txt = ReadUtf8File(g_State.logsDir / L"bedrocklod.log");
-            if (txt.find("BedrockLOD") != std::string::npos || txt.find("initialized") != std::string::npos) {
+            if (unified.find("[LOD]") != std::string::npos) {
                 lodOk = true;
+            } else {
+                const std::string txt = ReadUtf8File(g_State.logsDir / L"bedrocklod.log");
+                if (txt.find("BedrockLOD") != std::string::npos || txt.find("initialized") != std::string::npos) {
+                    lodOk = true;
+                }
             }
         }
         if (vptOk && lodOk) {
@@ -438,7 +481,7 @@ bool PollStartupHealth(std::wstring& outDiag) {
     std::wstring warn = L"Injected, but health log timeout for:";
     if (!vptOk) warn += L" VibrantPT";
     if (!lodOk) warn += L" BedrockLOD";
-    warn += L" (check logs\\).";
+    warn += L" (check logs\\bedrockinjector.log).";
     outDiag = warn;
     return true;
 }
@@ -471,9 +514,15 @@ bool LaunchAndMonitor(bool silentMode, std::wstring& outMsg) {
         }
     }
 
-    // Clear stale crash logs before launch so the health monitor only flags fresh crashes
-    std::filesystem::remove(g_State.logsDir / L"vibrantpt_crash.log", ec);
-    std::filesystem::remove(g_State.logsDir / L"bedrocklod_crash.log", ec);
+    // Truncate/rotate unified log and remove stale crash logs before launch
+    ResetUnifiedLogs(g_State.logsDir);
+    char launchBuf[256]{};
+    std::snprintf(launchBuf, sizeof(launchBuf),
+                  "Launching Minecraft Bedrock (VibrantPT=%d BedrockLOD=%d pack=%s lodPresetIdx=%d shadows=%d)",
+                  g_State.enableVibrantPt ? 1 : 0, g_State.enableBedrockLod ? 1 : 0,
+                  g_State.activePackId.c_str(), g_State.lodDistPresetIdx,
+                  g_State.lodDistantShadows ? 1 : 0);
+    AppendUnifiedLog(g_State.logsDir, "LAUNCHER", "INFO", launchBuf);
 
     std::wstring cmd = L"\"" + injPath.wstring() + L"\" --launch --manifest \"" + g_State.manifestPath.wstring() + L"\"";
     STARTUPINFOW si{}; si.cb = sizeof(si); PROCESS_INFORMATION pi{};

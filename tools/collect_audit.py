@@ -1,0 +1,248 @@
+#!/usr/bin/env python3
+"""
+Unified audit collector for BedrockInjector + VibrantPT + BedrockLOD.
+Writes a comprehensive diagnostics packet to BedrockInjector/docs/audits/bedrock_audit_latest.txt.
+"""
+import csv
+import math
+import os
+import subprocess
+from collections import Counter
+from pathlib import Path
+
+RT_DIR   = Path(r"C:\Users\kaize\Documents\Projects\BedrockRuntime")
+INJ_DIR  = Path(r"C:\Users\kaize\Documents\Projects\BedrockInjector")
+BLOD_DIR = Path(r"C:\Users\kaize\Documents\Projects\BedrockLOD")
+VPT_DIR  = Path(r"C:\Users\kaize\Documents\Projects\VibrantPT")
+
+OUT_DIR = INJ_DIR / "docs" / "audits"
+OUT_DIR.mkdir(parents=True, exist_ok=True)
+OUT_PATH = OUT_DIR / "bedrock_audit_latest.txt"
+
+lines = ["=== BEDROCKINJECTOR + VIBRANTPT + BEDROCKLOD UNIFIED AUDIT ==="]
+
+
+def add(s: str = "") -> None:
+    lines.append(s)
+
+
+def dump_text_smart(path: Path, head_n: int = 80, tail_n: int = 240, include_warn_err: bool = False) -> None:
+    add("")
+    add(f"=== LOG/CFG: {path} ===")
+    if not path.is_file():
+        add("(missing)")
+        return
+    fl = path.read_text(encoding="utf-8", errors="replace").splitlines()
+    add(f"total_lines={len(fl)}")
+    if len(fl) <= head_n + tail_n:
+        lines.extend(fl)
+        return
+    lines.extend(fl[:head_n])
+    add(f"... (skipped {len(fl) - head_n - tail_n} middle lines) ...")
+    if include_warn_err:
+        mid = fl[head_n : len(fl) - tail_n]
+        important = [
+            f"L{idx + head_n + 1}: {ln}"
+            for idx, ln in enumerate(mid)
+            if any(tok in ln for tok in ("[WARN]", "[ERROR]", "CRASH", "SampleGrid OK", "World switched", "[HorizonShadow]", "[BLAS_STAGE_FAIL]"))
+        ]
+        if important:
+            add(f"--- middle WARN/ERROR/KEY lines ({len(important)} total, showing up to 120) ---")
+            lines.extend(important[:120])
+    lines.extend(fl[-tail_n:])
+
+
+def dump_hitch_digest(path: Path) -> None:
+    add("")
+    add(f"=== HITCH LOG FULL STATISTICAL DIGEST: {path} ===")
+    if not path.is_file():
+        add("(missing)")
+        return
+    rows = []
+    header = []
+    with path.open("r", encoding="utf-8", errors="replace", newline="") as f:
+        reader = csv.reader(f)
+        for row in reader:
+            if not row:
+                continue
+            if not header and ("present_ms" in row or "frame" in row[0].lower()):
+                header = [c.strip() for c in row]
+                continue
+            rows.append(row)
+    add(f"total_data_rows={len(rows)}")
+    if not rows:
+        return
+
+    pres_idx = 2
+    culprit_idx = -1
+    if header:
+        for i, h in enumerate(header):
+            hl = h.lower()
+            if hl == "present_ms":
+                pres_idx = i
+            elif "culprit" in hl:
+                culprit_idx = i
+
+    parsed = []
+    culprits = Counter()
+    for idx, r in enumerate(rows):
+        try:
+            pms = float(r[pres_idx]) if pres_idx < len(r) else 0.0
+        except ValueError:
+            continue
+        culp = r[culprit_idx].strip() if (culprit_idx >= 0 and culprit_idx < len(r)) else (r[-1].strip() if r else "")
+        if culp:
+            culprits[culp] += 1
+        parsed.append((pms, idx + 1, r))
+
+    if not parsed:
+        add("(no numeric present_ms rows)")
+        return
+
+    vals = sorted(x[0] for x in parsed)
+    n = len(vals)
+
+    def pct(p: float) -> float:
+        pos = min(n - 1, max(0, int(math.ceil(p * n)) - 1))
+        return vals[pos]
+
+    over_50 = sum(1 for v in vals if v >= 50.0)
+    over_100 = sum(1 for v in vals if v >= 100.0)
+    over_500 = sum(1 for v in vals if v >= 500.0)
+    add(
+        f"present_ms: p50={pct(0.50):.2f}  p95={pct(0.95):.2f}  p99={pct(0.99):.2f}  "
+        f"max={vals[-1]:.2f}  >=50ms:{over_50}  >=100ms:{over_100}  >=500ms:{over_500}"
+    )
+    if culprits:
+        add("culprit_counts: " + ", ".join(f"{k}={v}" for k, v in culprits.most_common(12)))
+
+    add("--- TOP 25 SLOWEST FRAMES ACROSS ENTIRE SESSION ---")
+    if header:
+        add("  row | " + ",".join(header))
+    for pms, row_no, r in sorted(parsed, key=lambda x: x[0], reverse=True)[:25]:
+        add(f"  #{row_no:05d} ({pms:7.2f} ms) | " + ",".join(r))
+
+    add("--- LAST 15 ROWS ---")
+    for r in rows[-15:]:
+        add("  " + ",".join(r))
+
+
+def dump_calibration_summary(path: Path) -> None:
+    add("")
+    add(f"=== CALIBRATION LOG SUMMARY + TAIL: {path} ===")
+    if not path.is_file():
+        add("(missing)")
+        return
+    fl = path.read_text(encoding="utf-8", errors="replace").splitlines()
+    add(f"total_lines={len(fl)}")
+    keys = ("[BLAS_STAGE_FAIL]", "[RD_FRONTEND]", "[RESIZE_DIAG]", "[WORLD_RESET]", "vram_mb=")
+    counts = {k: sum(1 for ln in fl if k in ln) for k in keys}
+    add("key_counts: " + ", ".join(f"{k}={v}" for k, v in counts.items()))
+    for tag in ("[BLAS_STAGE_FAIL]", "[RESIZE_DIAG]", "[WORLD_RESET]"):
+        hits = [ln for ln in fl if tag in ln]
+        if hits:
+            add(f"--- {tag} (showing up to 20 of {len(hits)}) ---")
+            lines.extend(hits[:10])
+            if len(hits) > 20:
+                add(f"  ... ({len(hits) - 20} omitted) ...")
+                lines.extend(hits[-10:])
+            elif len(hits) > 10:
+                lines.extend(hits[10:])
+    add("--- LAST 60 CALIBRATION LINES ---")
+    lines.extend(fl[-60:])
+
+
+def dump_src(path: Path, start_ln: int = 1, end_ln: int = 240) -> None:
+    add("")
+    add(f"=== SRC: {path} ===")
+    if not path.is_file():
+        add("(missing)")
+        return
+    fl = path.read_text(encoding="utf-8", errors="replace").splitlines()
+    s = max(1, start_ln)
+    e = min(len(fl), end_ln) if end_ln > 0 else len(fl)
+    add(f"lines={s}..{e} / {len(fl)}")
+    for i in range(s, e + 1):
+        add(f"{i:4d}: {fl[i - 1]}")
+
+
+def grep_src(path: Path, needles, ctx: int = 4, max_hits: int = 24) -> None:
+    add("")
+    add(f"=== GREP: {path} ===")
+    if not path.is_file():
+        add("(missing)")
+        return
+    fl = path.read_text(encoding="utf-8", errors="replace").splitlines()
+    hits = 0
+    last_hi = -1
+    for i, ln in enumerate(fl):
+        lo_ln = ln.lower()
+        if any(n.lower() in lo_ln for n in needles):
+            lo = max(0, i - ctx)
+            hi = min(len(fl) - 1, i + ctx)
+            if lo <= last_hi:
+                lo = last_hi + 1
+            for j in range(lo, hi + 1):
+                add(f"{j + 1:5d}: {fl[j]}")
+            add("---")
+            last_hi = hi
+            hits += 1
+            if hits >= max_hits:
+                add("... truncated hits ...")
+                break
+
+
+add("")
+add("--- 1. UNIFIED RUNTIME LOGS, CRASH LOGS, HITCH DIGEST & CONFIGS ---")
+dump_text_smart(RT_DIR / "bedrock_mods.json", 120, 120)
+
+logs_dir = RT_DIR / "logs"
+if logs_dir.is_dir():
+    # Unified logs first
+    dump_text_smart(logs_dir / "bedrockinjector.log", 100, 260, include_warn_err=True)
+    dump_text_smart(logs_dir / "bedrockinjector_crash.log", 120, 120)
+    dump_hitch_digest(logs_dir / "vibrantpt_hitch.log")
+    dump_calibration_summary(logs_dir / "vibrantpt_calibration.log")
+    # Settings JSONs & any standalone fallback logs
+    handled = {"bedrockinjector.log", "bedrockinjector_crash.log", "vibrantpt_hitch.log", "vibrantpt_calibration.log"}
+    for fn in sorted(os.listdir(logs_dir)):
+        if fn.lower() in handled:
+            continue
+        fp = logs_dir / fn
+        if fp.is_file() and fn.lower().endswith((".log", ".json")):
+            dump_text_smart(fp, 60, 140, include_warn_err=True)
+
+add("")
+add("=== LOD CACHE INVENTORY ===")
+cache_dir = RT_DIR / "lod_cache"
+if cache_dir.is_dir():
+    for p in sorted(cache_dir.rglob("*")):
+        if p.is_file():
+            rel = p.relative_to(cache_dir)
+            mb = round(p.stat().st_size / 1048576.0, 2)
+            add(f"  {rel} ({mb} MB)")
+
+add("")
+add("--- 2. WINDOWS EVENT LOG (EventID 1000, last 3) ---")
+try:
+    r = subprocess.run(
+        ["wevtutil", "qe", "Application", "/q:*[System[(EventID=1000)]]", "/f:text", "/c:3", "/rd:true"],
+        capture_output=True, text=True, timeout=15
+    )
+    add(r.stdout.strip() if r.stdout else "(empty)")
+except Exception as e:
+    add(f"wevtutil err: {e}")
+
+add("")
+add("--- 3. KEY HOST + LOD + SHADER SOURCE EXCERPTS ---")
+dump_src(INJ_DIR / "offsets.json", 1, 120)
+dump_src(INJ_DIR / "src" / "host" / "BedrockHostApiV1.h", 1, 180)
+grep_src(INJ_DIR / "src" / "host" / "HostRuntime.cpp", ["Api_SampleTerrainGrid", "TryExtractLevelMetadataSync", "SampleGrid OK", "HostVehHandler"], ctx=5, max_hits=16)
+grep_src(BLOD_DIR / "mod" / "src" / "lod" / "LodManager.cpp", ["mHostGenGateMutex", "mDirtyLiveDl0Sections", "WorldPollerLoop", "SeederLoop", "World switched"], ctx=5, max_hits=18)
+grep_src(BLOD_DIR / "mod" / "src" / "render" / "HorizonRenderer.cpp", ["mShadowPendingUploads", "HorizonShadow", "HorizonStats", "RecordLodPasses"], ctx=5, max_hits=16)
+grep_src(VPT_DIR / "mod" / "shaders" / "translucent_composite.hlsl", ["ShadeReflHitT", "isFoliage", "TraceShadowVisibility"], ctx=5, max_hits=12)
+grep_src(VPT_DIR / "mod" / "shaders" / "composite_shared.hlsli", ["LookupCacheAtWorldHit", "isFoliage", "ApplyOutdoorFog"], ctx=5, max_hits=12)
+grep_src(VPT_DIR / "mod" / "src" / "dxr" / "AccelerationStructureManager.cpp", ["vertPoolBytes", "VertexUsedBytes", "Evict"], ctx=4, max_hits=12)
+
+OUT_PATH.write_text("\n".join(lines) + "\n", encoding="utf-8")
+print(f"WROTE {OUT_PATH} ({OUT_PATH.stat().st_size / 1024.0:.1f} KB, {len(lines)} lines)")
