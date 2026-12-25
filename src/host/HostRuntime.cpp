@@ -894,10 +894,59 @@ bool SampleOverworldQuartSafe(
                         if (IsReadableUserMemory(biome, g_Off.biomeNameOffset + 32u)) {
                             const auto* bb = static_cast<const uint8_t*>(biome);
                             biomeId = *reinterpret_cast<const uint16_t*>(bb + g_Off.biomeIdOffset);
-                            TryReadStdStringSafe(bb + g_Off.biomeNameOffset, biomeNameBuf, sizeof(biomeNameBuf));
+                            if (!TryReadStdStringSafe(bb + g_Off.biomeNameOffset, biomeNameBuf, sizeof(biomeNameBuf))) {
+                                // Fallback: try HashedString (+8) if direct string failed
+                                TryReadStdStringSafe(bb + g_Off.biomeNameOffset + 8u, biomeNameBuf, sizeof(biomeNameBuf));
+                            }
                         }
                     }
                 }
+            }
+        }
+
+        // Canonical Bedrock biome-ID fallback if Biome::mName string was empty/unreadable (eliminates "<unnamed>")
+        if (biomeNameBuf[0] == '\0') {
+            const char* idName = nullptr;
+            switch (biomeId) {
+            case 0u: case 24u: case 42u: case 43u: idName = "ocean"; break;
+            case 44u: case 47u: idName = "warm_ocean"; break;
+            case 45u: case 48u: idName = "lukewarm_ocean"; break;
+            case 46u: case 49u: idName = "cold_ocean"; break;
+            case 10u: case 50u: idName = "frozen_ocean"; break;
+            case 1u: case 129u: idName = "plains"; break;
+            case 2u: case 17u: case 130u: idName = "desert"; break;
+            case 3u: case 34u: case 131u: case 162u: idName = "extreme_hills"; break;
+            case 4u: case 18u: idName = "forest"; break;
+            case 132u: idName = "flower_forest"; break;
+            case 5u: case 19u: case 133u: idName = "taiga"; break;
+            case 30u: case 31u: case 158u: idName = "cold_taiga"; break;
+            case 32u: case 33u: case 160u: case 161u: idName = "mega_taiga"; break;
+            case 6u: case 134u: idName = "swampland"; break;
+            case 7u: idName = "river"; break;
+            case 11u: idName = "frozen_river"; break;
+            case 12u: case 13u: case 140u: idName = "ice_plains"; break;
+            case 14u: case 15u: idName = "mushroom_island"; break;
+            case 16u: idName = "beach"; break;
+            case 25u: idName = "stone_beach"; break;
+            case 26u: idName = "cold_beach"; break;
+            case 21u: case 22u: case 23u: case 149u: case 151u: case 168u: case 169u: idName = "jungle"; break;
+            case 27u: case 28u: case 155u: case 156u: idName = "birch_forest"; break;
+            case 29u: case 157u: idName = "roofed_forest"; break;
+            case 35u: case 36u: case 163u: case 164u: idName = "savanna"; break;
+            case 37u: case 38u: case 39u: case 165u: case 166u: case 167u: idName = "mesa"; break;
+            case 182u: idName = "meadow"; break;
+            case 183u: idName = "grove"; break;
+            case 184u: idName = "snowy_slopes"; break;
+            case 185u: idName = "jagged_peaks"; break;
+            case 186u: idName = "frozen_peaks"; break;
+            case 187u: idName = "stony_peaks"; break;
+            case 191u: idName = "mangrove_swamp"; break;
+            case 192u: idName = "cherry_grove"; break;
+            case 193u: idName = "pale_garden"; break;
+            default: break;
+            }
+            if (idName != nullptr) {
+                std::snprintf(biomeNameBuf, sizeof(biomeNameBuf), "%s", idName);
             }
         }
 
