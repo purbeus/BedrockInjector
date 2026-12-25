@@ -927,23 +927,27 @@ uint8_t ClassifyBiomeTreeKind(
         return 0u;
     }
     if (has("badlands") || has("mesa")) {
-        return has("wooded") ? 2u : 0u;
+        return has("wooded") ? BEDROCK_TREE_FOREST_OAK : BEDROCK_TREE_NONE;
     }
-    if (has("cherry"))                                           return 8u;
-    if (has("pale_garden"))                                      return 10u;
-    if (has("dark_forest") || has("roofed"))                     return 4u;
-    if (has("jungle") || has("bamboo"))                          return 6u;
-    if (has("snowy_taiga") || has("cold_taiga") || has("grove")) return 11u;
-    if (has("taiga") || has("spruce") || has("redwood") || has("pine")) return 5u;
-    if (has("birch"))                                            return 3u;
-    if (has("swamp") || has("mangrove"))                         return 9u;
-    if (has("savanna"))                                          return 7u;
-    if (has("forest"))                                           return 2u;
+    if (has("cherry"))                                           return BEDROCK_TREE_CHERRY_GROVE;
+    if (has("pale_garden"))                                      return BEDROCK_TREE_PALE_GARDEN;
+    if (has("dark_forest") || has("roofed"))                     return BEDROCK_TREE_DARK_FOREST;
+    if (has("jungle") || has("bamboo"))                          return BEDROCK_TREE_JUNGLE_EMERGENT;
+    if (has("snowy_taiga") || has("cold_taiga") || has("grove")) return BEDROCK_TREE_SNOWY_TAIGA;
+    if (has("mega_taiga") || has("redwood") || has("old_growth_pine") || has("old_growth_spruce")) {
+        return BEDROCK_TREE_OLD_GROWTH_SPRUCE;
+    }
+    if (has("taiga") || has("spruce") || has("pine"))            return BEDROCK_TREE_TAIGA_SPRUCE;
+    if (has("birch"))                                            return BEDROCK_TREE_BIRCH;
+    if (has("swamp") || has("mangrove"))                         return BEDROCK_TREE_SWAMP_MANGROVE;
+    if (has("savanna"))                                          return BEDROCK_TREE_SAVANNA_ACACIA;
+    if (has("flower_forest"))                                    return BEDROCK_TREE_FLOWER_FOREST;
+    if (has("forest"))                                           return BEDROCK_TREE_FOREST_OAK;
     if (has("extreme_hills") || has("windswept")) {
-        return (surfY >= 118) ? 0u : (has("plus_trees") || has("forest") ? 5u : 1u);
+        return (surfY >= 118) ? BEDROCK_TREE_NONE : (has("plus_trees") || has("forest") ? BEDROCK_TREE_TAIGA_SPRUCE : BEDROCK_TREE_PLAINS_SPARSE);
     }
-    if (has("plains") || has("meadow") || has("sunflower"))      return 1u;
-    return 1u;
+    if (has("plains") || has("meadow") || has("sunflower"))      return BEDROCK_TREE_PLAINS_SPARSE;
+    return BEDROCK_TREE_PLAINS_SPARSE;
 }
 
 void ClassifyBiomeSurface(
@@ -2295,10 +2299,10 @@ int32_t SampleNetherGridV2Locked(
 
                 uint32_t floorTopRgb = netherrackRgb;
                 uint32_t wallRgb     = netherrackRgb;
-                if (bid == 178u)      { floorTopRgb = crimsonTopRgb; wallRgb = netherrackRgb; }
-                else if (bid == 179u) { floorTopRgb = warpedTopRgb;  wallRgb = netherrackRgb; }
+                if (bid == 178u)      { floorTopRgb = crimsonTopRgb; wallRgb = netherrackRgb; col.treeKind = BEDROCK_TREE_CRIMSON_FUNGI; }
+                else if (bid == 179u) { floorTopRgb = warpedTopRgb;  wallRgb = netherrackRgb; col.treeKind = BEDROCK_TREE_WARPED_FUNGI;  }
                 else if (bid == 180u) { floorTopRgb = soulSandRgb;   wallRgb = soulSandRgb;   }
-                else if (bid == 181u) { floorTopRgb = basaltRgb;     wallRgb = basaltRgb;     }
+                else if (bid == 181u) { floorTopRgb = basaltRgb;     wallRgb = basaltRgb;     col.treeKind = BEDROCK_TREE_BASALT_PILLARS; }
 
                 // Scan bottom-up (y=0..127) to capture floor + lava sea (Y<=31) + ledges + ceiling!
                 RawBlockKind curKind = RawBlockKind::Air;
@@ -2440,8 +2444,9 @@ int32_t SampleEndGridV2Locked(
                 }
 
                 // Iconic End Obsidian Pillar ring around (0, 0) at r=43 blocks (10 pillars)
-                const int32_t distSq = wx * wx + wz * wz;
-                if (distSq >= 1300 && distSq <= 2500 && col.spanCount > 0u) {
+                const int64_t distSq64 = static_cast<int64_t>(wx) * static_cast<int64_t>(wx) +
+                                         static_cast<int64_t>(wz) * static_cast<int64_t>(wz);
+                if (distSq64 >= 1300LL && distSq64 <= 2500LL && col.spanCount > 0u) {
                     for (int pi = 0; pi < 10; ++pi) {
                         const double ang = static_cast<double>(pi) * (2.0 * 3.14159265358979323846 / 10.0);
                         const int32_t px = static_cast<int32_t>(std::lround(42.0 * std::cos(ang)));
@@ -2459,6 +2464,9 @@ int32_t SampleEndGridV2Locked(
                             break;
                         }
                     }
+                } else if (distSq64 > 1000LL * 1000LL && col.spanCount > 0u) {
+                    // Outer End islands: hint purple Chorus clusters (r > 1000m)
+                    col.treeKind = BEDROCK_TREE_END_CHORUS;
                 }
 
                 if (col.spanCount > 0u) ++validCols;
