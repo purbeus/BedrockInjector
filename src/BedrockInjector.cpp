@@ -186,7 +186,7 @@ void PrintUsage() {
     std::wprintf(
         L"BedrockInjector - Multi-Mod Native Injector for Minecraft Bedrock\n"
         L"Usage:\n"
-        L"  BedrockInjector.exe [--launch] [--wait] [--nowait] [--manifest <bedrock_mods.json>] [--dll <path>]...\n"
+        L"  BedrockInjector.exe [--launch] [--wait] [--nowait] [--timeout <sec>] [--manifest <bedrock_mods.json>] [--dll <path>]...\n"
     );
 }
 
@@ -199,6 +199,7 @@ int wmain(int argc, wchar_t** argv) {
     bool waitMode   = false;
     bool nowaitMode = false;
     bool launchMode = false;
+    uint32_t timeoutSec = 0u;
     std::wstring manifestArg;
     std::vector<std::wstring> explicitDlls;
 
@@ -210,6 +211,9 @@ int wmain(int argc, wchar_t** argv) {
         } else if (std::wcscmp(argv[i], L"--launch") == 0) {
             launchMode = true;
             waitMode   = true;
+        } else if (std::wcscmp(argv[i], L"--timeout") == 0 && i + 1 < argc) {
+            const unsigned long parsed = std::wcstoul(argv[++i], nullptr, 10);
+            if (parsed >= 5ul && parsed <= 600ul) timeoutSec = static_cast<uint32_t>(parsed);
         } else if (std::wcscmp(argv[i], L"--help") == 0 || std::wcscmp(argv[i], L"-h") == 0) {
             PrintUsage();
             return 0;
@@ -333,8 +337,11 @@ int wmain(int argc, wchar_t** argv) {
             }
         }
 
+        const ULONGLONG waitLimitMs = static_cast<ULONGLONG>(timeoutSec > 0u ? timeoutSec : (launchMode ? 60u : 120u)) * 1000ull;
+        const ULONGLONG waitStartMs = GetTickCount64();
         if (targetPid == 0u) {
-            std::wprintf(L"[BedrockInjector] Waiting for Minecraft.Windows.exe (initial=%zu)...\n", initialPids.size());
+            std::wprintf(L"[BedrockInjector] Waiting for Minecraft.Windows.exe (initial=%zu, timeout=%llus)...\n",
+                         initialPids.size(), static_cast<unsigned long long>(waitLimitMs / 1000ull));
         }
         while (targetPid == 0u) {
             const std::vector<DWORD> curPids = FindMinecraftPids();
@@ -345,7 +352,15 @@ int wmain(int argc, wchar_t** argv) {
                 targetPid = curPids.front();
                 break;
             }
-            if (targetPid == 0u) Sleep(5u);
+            if (targetPid == 0u) {
+                if ((GetTickCount64() - waitStartMs) >= waitLimitMs) {
+                    std::fwprintf(stderr, L"[BedrockInjector] Timed out waiting for Minecraft.Windows.exe after %llus.\n",
+                                  static_cast<unsigned long long>(waitLimitMs / 1000ull));
+                    AppendInjectorLog(logsDir, "ERROR", "Timed out waiting for Minecraft.Windows.exe");
+                    return 11;
+                }
+                Sleep(15u);
+            }
         }
     } else {
         const std::vector<DWORD> curPids = FindMinecraftPids();

@@ -7,6 +7,10 @@
 #include <sstream>
 #include <string>
 #include <vector>
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <Windows.h>
 
 namespace bedrockinjector {
 
@@ -38,10 +42,23 @@ inline bool WriteUtf8File(const std::filesystem::path& p, const std::string& con
     if (p.has_parent_path()) {
         std::filesystem::create_directories(p.parent_path(), ec);
     }
-    std::ofstream ofs(p, std::ios::out | std::ios::trunc | std::ios::binary);
-    if (!ofs.is_open()) return false;
-    ofs.write(content.data(), static_cast<std::streamsize>(content.size()));
-    return ofs.good();
+    const std::filesystem::path tmp = p.wstring() + L".tmp." + std::to_wstring(GetCurrentProcessId());
+    {
+        std::ofstream ofs(tmp, std::ios::out | std::ios::trunc | std::ios::binary);
+        if (!ofs.is_open()) return false;
+        ofs.write(content.data(), static_cast<std::streamsize>(content.size()));
+        ofs.flush();
+        if (!ofs.good()) {
+            ofs.close();
+            std::filesystem::remove(tmp, ec);
+            return false;
+        }
+    }
+    if (!MoveFileExW(tmp.c_str(), p.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        std::filesystem::remove(tmp, ec);
+        return false;
+    }
+    return true;
 }
 
 inline std::string EscapeJsonString(const std::string& s) {

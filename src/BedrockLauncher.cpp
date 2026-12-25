@@ -160,7 +160,19 @@ BedrockDetectInfo DetectBedrockInfo() {
             }
         }
     }
-    std::sort(cands.begin(), cands.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+    auto compareVersionDesc = [](const std::string& a, const std::string& b) -> bool {
+        size_t ia = 0u, ib = 0u;
+        while (ia < a.size() || ib < b.size()) {
+            uint64_t va = 0ull, vb = 0ull;
+            while (ia < a.size() && a[ia] >= '0' && a[ia] <= '9') { va = va * 10ull + static_cast<uint64_t>(a[ia++] - '0'); }
+            while (ib < b.size() && b[ib] >= '0' && b[ib] <= '9') { vb = vb * 10ull + static_cast<uint64_t>(b[ib++] - '0'); }
+            if (va != vb) return va > vb;
+            while (ia < a.size() && (a[ia] < '0' || a[ia] > '9')) ++ia;
+            while (ib < b.size() && (b[ib] < '0' || b[ib] > '9')) ++ib;
+        }
+        return a > b;
+    };
+    std::sort(cands.begin(), cands.end(), [&](const auto& a, const auto& b) { return compareVersionDesc(a.first, b.first); });
     const std::filesystem::path xb(L"C:\\XboxGames\\Minecraft for Windows\\Content\\Minecraft.Windows.exe");
     if (std::filesystem::is_regular_file(xb, ec)) cands.emplace_back("", xb);
 
@@ -215,19 +227,24 @@ bool RunIcaclsDirect(const std::filesystem::path& dir, const wchar_t* grantArg) 
     const UINT n = GetSystemDirectoryW(sysDir, MAX_PATH);
     if (n == 0u || n >= MAX_PATH - 16u) return false;
     const std::wstring icaclsExe = std::wstring(sysDir, n) + L"\\icacls.exe";
-    std::wstring cmd = L"\"" + icaclsExe + L"\" \"" + dir.wstring() + L"\" /grant \"" + grantArg + L"\" /T /Q";
+    // S-04: /L acts on symbolic links themselves rather than traversing out-of-tree targets
+    std::wstring cmd = L"\"" + icaclsExe + L"\" \"" + dir.wstring() + L"\" /grant \"" + grantArg + L"\" /T /L /Q";
     STARTUPINFOW si{}; si.cb = sizeof(si); PROCESS_INFORMATION pi{};
     if (!CreateProcessW(icaclsExe.c_str(), cmd.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) return false;
-    WaitForSingleObject(pi.hProcess, 15000u);
-    DWORD ec = 1u; GetExitCodeProcess(pi.hProcess, &ec);
+    const DWORD wr = WaitForSingleObject(pi.hProcess, 15000u);
+    DWORD ec = 1u;
+    if (wr == WAIT_OBJECT_0) GetExitCodeProcess(pi.hProcess, &ec);
     CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
-    return ec == 0u;
+    return (wr == WAIT_OBJECT_0) && (ec == 0u);
 }
 
-void RunFixPermissionsElevated() {
+bool RunFixPermissionsElevated(std::wstring* outErr = nullptr) {
     wchar_t selfExe[MAX_PATH]{};
     const DWORD len = GetModuleFileNameW(nullptr, selfExe, MAX_PATH);
-    if (len == 0u || len >= MAX_PATH) return;
+    if (len == 0u || len >= MAX_PATH) {
+        if (outErr) *outErr = L"Failed to resolve BedrockLauncher.exe path.";
+        return false;
+    }
     SHELLEXECUTEINFOW sei{};
     sei.cbSize       = sizeof(sei);
     sei.fMask        = SEE_MASK_NOCLOSEPROCESS;
@@ -235,28 +252,83 @@ void RunFixPermissionsElevated() {
     sei.lpFile       = selfExe;
     sei.lpParameters = L"--fix-acls";
     sei.nShow        = SW_HIDE;
-    if (ShellExecuteExW(&sei) && sei.hProcess != nullptr) {
-        WaitForSingleObject(sei.hProcess, 20000u);
-        CloseHandle(sei.hProcess);
+    if (!ShellExecuteExW(&sei) || sei.hProcess == nullptr) {
+        const DWORD err = GetLastError();
+        if (outErr) {
+            *outErr = (err == ERROR_CANCELLED)
+                ? L"Administrator elevation was canceled by user."
+                : (L"Failed to start elevated ACL fix (Win32 err=" + std::to_wstring(err) + L").");
+        }
+        return false;
     }
+    const DWORD wr = WaitForSingleObject(sei.hProcess, 20000u);
+    DWORD exitCode = 1u;
+    if (wr == WAIT_OBJECT_0) {
+        GetExitCodeProcess(sei.hProcess, &exitCode);
+    }
+    CloseHandle(sei.hProcess);
+    if (wr != WAIT_OBJECT_0) {
+        if (outErr) *outErr = L"Elevated icacls permission update timed out.";
+        return false;
+    }
+    if (exitCode != 0u) {
+        if (outErr) *outErr = L"Elevated icacls failed (exit code " + std::to_wstring(exitCode) + L"). Check folder ownership/ACLs.";
+        return false;
+    }
+    return true;
 }
 
 void UpsertJsonKey(std::string& txt, const std::string& key, const std::string& rawVal) {
     if (txt.empty()) {
-        txt = "{\n  \"" + key + "\": " + rawVal + "\n}\n";
+        txt = "{\n  \"" + EscapeJsonString(key) + "\": " + rawVal + "\n}\n";
         return;
     }
-    const std::string needle = "\"" + key + "\"";
-    size_t pos = txt.find(needle);
-    if (pos != std::string::npos) {
-        size_t col = txt.find(':', pos + needle.size());
-        if (col != std::string::npos) {
-            size_t end = txt.find_first_of(",\r\n}", col + 1u);
-            if (end != std::string::npos) {
-                txt.replace(col + 1u, end - (col + 1u), " " + rawVal);
-                return;
+    const std::string needle = "\"" + EscapeJsonString(key) + "\"";
+    // String-aware top-level key scan so values containing the key name or commas/braces are never corrupted
+    size_t pos = std::string::npos;
+    int depth = 0;
+    for (size_t i = 0u; i < txt.size(); ++i) {
+        const char c = txt[i];
+        if (c == '"') {
+            const size_t strStart = i;
+            ++i;
+            while (i < txt.size() && txt[i] != '"') {
+                if (txt[i] == '\\' && i + 1u < txt.size()) ++i;
+                ++i;
             }
+            if (depth == 1 && i < txt.size()) {
+                const size_t strLen = i - strStart + 1u;
+                if (strLen == needle.size() && txt.compare(strStart, strLen, needle) == 0) {
+                    size_t look = i + 1u;
+                    while (look < txt.size() && (txt[look] == ' ' || txt[look] == '\t' || txt[look] == '\r' || txt[look] == '\n')) ++look;
+                    if (look < txt.size() && txt[look] == ':') {
+                        pos = look;
+                        break;
+                    }
+                }
+            }
+            continue;
         }
+        if (c == '{') ++depth;
+        else if (c == '}') --depth;
+    }
+    if (pos != std::string::npos) {
+        size_t valStart = pos + 1u;
+        while (valStart < txt.size() && (txt[valStart] == ' ' || txt[valStart] == '\t')) ++valStart;
+        size_t end = valStart;
+        if (valStart < txt.size() && txt[valStart] == '"') {
+            ++end;
+            while (end < txt.size() && txt[end] != '"') {
+                if (txt[end] == '\\' && end + 1u < txt.size()) ++end;
+                ++end;
+            }
+            if (end < txt.size()) ++end;
+        } else {
+            end = txt.find_first_of(",\r\n}", valStart);
+            if (end == std::string::npos) end = txt.size();
+        }
+        txt.replace(pos + 1u, end - (pos + 1u), " " + rawVal);
+        return;
     }
     size_t closeBrace = txt.rfind('}');
     if (closeBrace != std::string::npos) {
@@ -266,7 +338,7 @@ void UpsertJsonKey(std::string& txt, const std::string& key, const std::string& 
             --prevNonWs;
         }
         const bool needComma = (prevNonWs > 0u && txt[prevNonWs - 1u] != '{' && txt[prevNonWs - 1u] != ',');
-        const std::string insertion = (needComma ? ",\n" : "\n") + std::string("  \"") + key + "\": " + rawVal + "\n";
+        const std::string insertion = (needComma ? ",\n" : "\n") + std::string("  \"") + EscapeJsonString(key) + "\": " + rawVal + "\n";
         txt.replace(prevNonWs, closeBrace - prevNonWs, insertion);
     }
 }
@@ -512,10 +584,18 @@ bool LaunchAndMonitor(bool silentMode, std::wstring& outMsg) {
                 g_State.hwnd,
                 L"AppContainer permissions (S-1-15-2-1) need to be granted on BedrockRuntime\\, logs\\, and lod_cache\\. Fix now?",
                 L"BedrockLauncher", MB_YESNO | MB_ICONQUESTION) == IDYES) {
-            RunFixPermissionsElevated();
+            std::wstring aclErr;
+            if (!RunFixPermissionsElevated(&aclErr)) {
+                outMsg = aclErr.empty() ? L"Failed to apply AppContainer ACL permissions." : aclErr;
+                return false;
+            }
             g_State.aclOk = CheckAppContainerAcl(g_State.rootDir) &&
                             CheckAppContainerAcl(g_State.logsDir) &&
                             CheckAppContainerAcl(g_State.lodCacheDir);
+            if (!g_State.aclOk) {
+                outMsg = L"AppContainer ACL verification still failed after elevation. Check folder security.";
+                return false;
+            }
         }
     }
 
@@ -535,17 +615,42 @@ bool LaunchAndMonitor(bool silentMode, std::wstring& outMsg) {
         outMsg = L"Failed to launch BedrockInjector.exe.";
         return false;
     }
-    WaitForSingleObject(pi.hProcess, 25000u);
+    const DWORD waitRes = WaitForSingleObject(pi.hProcess, 25000u);
     DWORD exitCode = 0u;
-    GetExitCodeProcess(pi.hProcess, &exitCode);
+    if (waitRes == WAIT_OBJECT_0) {
+        GetExitCodeProcess(pi.hProcess, &exitCode);
+    }
     CloseHandle(pi.hThread);
     CloseHandle(pi.hProcess);
 
+    if (waitRes != WAIT_OBJECT_0) {
+        outMsg = L"BedrockInjector.exe timed out waiting for Minecraft Bedrock.";
+        return false;
+    }
     if (exitCode != 0u && exitCode != STILL_ACTIVE) {
         outMsg = L"BedrockInjector exited with code " + std::to_wstring(exitCode) + L". Check logs\\.";
         return false;
     }
     return PollStartupHealth(outMsg);
+}
+
+constexpr UINT kMsgLaunchDone = WM_APP + 1u;
+
+struct LaunchWorkerResult {
+    bool         ok = false;
+    std::wstring status;
+};
+
+DWORD WINAPI LaunchWorkerThread(LPVOID param) {
+    HWND hwnd = static_cast<HWND>(param);
+    auto* res = new LaunchWorkerResult();
+    res->ok = LaunchAndMonitor(false, res->status);
+    if (hwnd != nullptr && IsWindow(hwnd)) {
+        PostMessageW(hwnd, kMsgLaunchDone, 0, reinterpret_cast<LPARAM>(res));
+    } else {
+        delete res;
+    }
+    return 0u;
 }
 
 void RefreshUiControls() {
@@ -665,9 +770,19 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 PersistBedrockLodSettings();
             }
         } else if (id == kIdBtnFixAcl) {
-            RunFixPermissionsElevated();
+            std::wstring aclErr;
+            const bool fixed = RunFixPermissionsElevated(&aclErr);
             ScanState();
             RefreshUiControls();
+            if (!fixed || !g_State.aclOk) {
+                const std::wstring msg = !aclErr.empty()
+                    ? aclErr
+                    : L"Permissions check still failed after icacls. Ensure the folder is on an NTFS volume.";
+                SetDlgItemTextW(hwnd, kIdLblStatus, msg.c_str());
+                MessageBoxW(hwnd, msg.c_str(), L"BedrockLauncher — Permissions", MB_OK | MB_ICONERROR);
+            } else {
+                SetDlgItemTextW(hwnd, kIdLblStatus, L"AppContainer permissions applied successfully.");
+            }
         } else if (id == kIdBtnRescan) {
             ScanState();
             RefreshUiControls();
@@ -688,15 +803,33 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 ShellExecuteW(hwnd, L"open", L"cmd.exe", params.c_str(), g_State.lodDir.c_str(), SW_SHOWNORMAL);
             }
         } else if (id == kIdBtnLaunch) {
+            // S-09: Run launch & health wait on a background worker thread so the Win32 UI stays responsive
+            EnableWindow(GetDlgItem(hwnd, kIdBtnLaunch), FALSE);
+            EnableWindow(GetDlgItem(hwnd, kIdBtnFixAcl), FALSE);
             SetDlgItemTextW(hwnd, kIdLblStatus, L"Launching Minecraft Bedrock & verifying mod startup...");
-            UpdateWindow(hwnd);
-            std::wstring status;
-            if (LaunchAndMonitor(false, status)) {
-                SetDlgItemTextW(hwnd, kIdLblStatus, status.c_str());
+            HANDLE hWorker = CreateThread(nullptr, 0u, &LaunchWorkerThread, hwnd, 0u, nullptr);
+            if (hWorker != nullptr) {
+                CloseHandle(hWorker);
+            } else {
+                EnableWindow(GetDlgItem(hwnd, kIdBtnLaunch), TRUE);
+                EnableWindow(GetDlgItem(hwnd, kIdBtnFixAcl), TRUE);
+                SetDlgItemTextW(hwnd, kIdLblStatus, L"Failed to start launch worker thread.");
+            }
+        }
+        return 0;
+    }
+    case kMsgLaunchDone: {
+        auto* res = reinterpret_cast<LaunchWorkerResult*>(lp);
+        EnableWindow(GetDlgItem(hwnd, kIdBtnLaunch), TRUE);
+        EnableWindow(GetDlgItem(hwnd, kIdBtnFixAcl), TRUE);
+        if (res != nullptr) {
+            SetDlgItemTextW(hwnd, kIdLblStatus, res->status.c_str());
+            if (res->ok) {
+                delete res;
                 PostQuitMessage(0);
             } else {
-                SetDlgItemTextW(hwnd, kIdLblStatus, status.c_str());
-                MessageBoxW(hwnd, status.c_str(), L"BedrockLauncher", MB_OK | MB_ICONERROR);
+                MessageBoxW(hwnd, res->status.c_str(), L"BedrockLauncher", MB_OK | MB_ICONERROR);
+                delete res;
             }
         }
         return 0;
@@ -715,7 +848,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 } // namespace
 } // namespace bedrockinjector
 
-int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR cmdLine, int nCmdShow) {
+int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR /*cmdLine*/, int nCmdShow) {
     using namespace bedrockinjector;
     SetProcessDPIAware();
 
@@ -731,11 +864,30 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR cmdLine, int nCmdShow) {
     g_State.lodDir          = g_State.rootDir / L"BedrockLOD";
     g_State.lodSettingsPath = g_State.logsDir / L"bedrocklod_settings.json";
 
+    // S-04: Match CLI flags as exact argv tokens (never substring wcsstr)
+    bool fixAclsFlag = false;
+    bool silentFlag  = false;
+    int argc = 0;
+    if (LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc); argv != nullptr) {
+        for (int i = 1; i < argc; ++i) {
+            if (std::wcscmp(argv[i], L"--fix-acls") == 0) fixAclsFlag = true;
+            else if (std::wcscmp(argv[i], L"--silent") == 0) silentFlag = true;
+        }
+        LocalFree(argv);
+    }
+
     std::error_code ec;
     std::filesystem::create_directories(g_State.logsDir, ec);
     std::filesystem::create_directories(g_State.lodCacheDir, ec);
 
-    if (cmdLine != nullptr && std::wcsstr(cmdLine, L"--fix-acls") != nullptr) {
+    if (fixAclsFlag) {
+        // S-04: Verify rootDir actually belongs to a BedrockRuntime deployment before modifying ACLs
+        const bool hasLauncher = std::filesystem::is_regular_file(g_State.rootDir / L"BedrockLauncher.exe", ec);
+        const bool hasInjector = std::filesystem::is_regular_file(g_State.rootDir / L"BedrockInjector.dll", ec) ||
+                                 std::filesystem::is_regular_file(g_State.rootDir / L"BedrockInjector.exe", ec);
+        if (!hasLauncher || !hasInjector) {
+            return 2;
+        }
         const bool ok1 = RunIcaclsDirect(g_State.rootDir,     L"*S-1-15-2-1:(OI)(CI)(RX)");
         const bool ok2 = RunIcaclsDirect(g_State.logsDir,     L"*S-1-15-2-1:(OI)(CI)(M)");
         const bool ok3 = RunIcaclsDirect(g_State.lodCacheDir, L"*S-1-15-2-1:(OI)(CI)(M)");
@@ -744,8 +896,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR cmdLine, int nCmdShow) {
 
     ScanState();
 
-    const bool silent = (cmdLine != nullptr && std::wcsstr(cmdLine, L"--silent") != nullptr);
-    if (silent) {
+    if (silentFlag) {
         std::wstring status;
         if (!LaunchAndMonitor(true, status)) {
             MessageBoxW(nullptr, status.c_str(), L"BedrockLauncher", MB_OK | MB_ICONERROR);

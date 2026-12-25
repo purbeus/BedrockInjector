@@ -7,12 +7,14 @@ SHA256SUMS.txt, Setup-And-Launch.bat (UAC + ACL + VCRedist + Game Pass check), a
 import argparse
 import hashlib
 import json
+import os
+import re
 import subprocess
 import sys
 import zipfile
 from pathlib import Path
 
-PROJECTS_ROOT = Path(r"C:\Users\kaize\Documents\Projects")
+PROJECTS_ROOT = Path(__file__).resolve().parent.parent.parent
 RUNTIME_DIR   = PROJECTS_ROOT / "BedrockRuntime"
 RELEASES_DIR  = PROJECTS_ROOT / "Releases"
 
@@ -43,7 +45,7 @@ STREAMLINE_DLLS = [
 ]
 
 PORTABLE_MANIFEST = {
-    "schema_version": 1,
+    "schemaVersion": 1,
     "mods": [
         {
             "id": "bedrockinjector_host",
@@ -76,53 +78,71 @@ PORTABLE_MANIFEST = {
 }
 
 SETUP_AND_LAUNCH_BAT = r"""@echo off
-setlocal EnableExtensions
+setlocal EnableExtensions EnableDelayedExpansion
 title BedrockInjector Suite - Setup & Launch
 
 :: 1. Self-elevate via UAC once so AppContainer ACLs can be applied cleanly
+set "SELF_BAT=%~f0"
 net session >nul 2>&1
 if %errorlevel% neq 0 (
     echo [Setup] Requesting Administrator permission to configure AppContainer ACLs...
-    powershell -NoProfile -ExecutionPolicy Bypass -Command "Start-Process -FilePath '%~f0' -Verb RunAs"
+    powershell -NoProfile -ExecutionPolicy Bypass -Command "Start-Process -FilePath $env:SELF_BAT -Verb RunAs"
     exit /b 0
 )
 
 set "ROOT=%~dp0"
-if "%ROOT:~-1%"=="\" set "ROOT=%ROOT:~0,-1%"
-cd /d "%ROOT%"
+if "!ROOT:~-1!"=="\" set "ROOT=!ROOT:~0,-1!"
+cd /d "!ROOT!"
 
 echo ====================================================================
 echo   BedrockInjector Suite (VibrantPT + BedrockLOD) - First-Time Setup
 echo ====================================================================
 
-:: 2. Unblock Mark-of-the-Web on extracted files
+:: 2. Unblock Mark-of-the-Web on extracted files (uses $env:ROOT to prevent command injection)
 echo [1/6] Unblocking downloaded files...
-powershell -NoProfile -ExecutionPolicy Bypass -Command "Get-ChildItem -LiteralPath '%ROOT%' -Recurse -File | Unblock-File -ErrorAction SilentlyContinue"
+powershell -NoProfile -ExecutionPolicy Bypass -Command "Get-ChildItem -LiteralPath $env:ROOT -Recurse -File | Unblock-File -ErrorAction SilentlyContinue"
 
-:: 3. Create writable AppContainer runtime folders & apply ACLs
+:: 3. Create writable AppContainer runtime folders & apply ACLs (/L avoids traversing symlinks)
 echo [2/6] Configuring UWP AppContainer permissions (S-1-15-2-1)...
-if not exist "%ROOT%\logs" mkdir "%ROOT%\logs"
-if not exist "%ROOT%\lod_cache" mkdir "%ROOT%\lod_cache"
-icacls "%ROOT%" /grant "*S-1-15-2-1:(OI)(CI)(RX)" /T /Q
-if %errorlevel% neq 0 (
-    echo [ERROR] icacls failed on "%ROOT%".
+if not exist "!ROOT!\logs" mkdir "!ROOT!\logs"
+if not exist "!ROOT!\lod_cache" mkdir "!ROOT!\lod_cache"
+icacls "!ROOT!" /grant "*S-1-15-2-1:(OI)(CI)(RX)" /T /L /Q
+if errorlevel 1 (
+    echo [ERROR] icacls failed on "!ROOT!".
     pause
     exit /b 1
 )
-icacls "%ROOT%\logs" /grant "*S-1-15-2-1:(OI)(CI)(M)" /T /Q
-icacls "%ROOT%\lod_cache" /grant "*S-1-15-2-1:(OI)(CI)(M)" /T /Q
+icacls "!ROOT!\logs" /grant "*S-1-15-2-1:(OI)(CI)(M)" /T /L /Q
+if errorlevel 1 (
+    echo [ERROR] icacls failed on "!ROOT!\logs".
+    pause
+    exit /b 1
+)
+icacls "!ROOT!\lod_cache" /grant "*S-1-15-2-1:(OI)(CI)(M)" /T /L /Q
+if errorlevel 1 (
+    echo [ERROR] icacls failed on "!ROOT!\lod_cache".
+    pause
+    exit /b 1
+)
 
 :: 4. Check installed Minecraft Bedrock (Game Pass / Microsoft Store) version
 echo [3/6] Checking installed Minecraft Bedrock (Microsoft.MinecraftUWP)...
 powershell -NoProfile -ExecutionPolicy Bypass -Command "$p = Get-AppxPackage -Name 'Microsoft.MinecraftUWP' | Select-Object -First 1; if ($p) { Write-Host ('  Found: ' + $p.PackageFullName + ' (Version ' + $p.Version + ')') } else { Write-Host '  [WARN] Microsoft.MinecraftUWP not detected. Install Minecraft Bedrock via Xbox / Store first.' }"
 
-:: 5. Check Visual C++ 2015-2022 x64 Redistributable (VCRUNTIME140_1.dll)
+:: 5. Check Visual C++ 2015-2022 x64 Redistributable (/MD runtime)
 echo [4/6] Checking Visual C++ 2015-2022 x64 Redistributable...
-if not exist "%SystemRoot%\System32\VCRUNTIME140_1.dll" (
-    echo   [WARN] VCRUNTIME140_1.dll not found in System32!
+set "VC_MISSING=0"
+if not exist "%SystemRoot%\System32\VCRUNTIME140_1.dll" set "VC_MISSING=1"
+if not exist "%SystemRoot%\System32\MSVCP140.dll" set "VC_MISSING=1"
+if "!VC_MISSING!"=="1" (
+    echo   [WARN] Visual C++ 2015-2022 x64 Redistributable DLLs missing in System32!
+    set "INSTALL_VC=Y"
     set /p INSTALL_VC="  Install Microsoft.VCRedist.2015+.x64 via winget now? [Y/n]: "
-    if /i not "%INSTALL_VC%"=="N" (
+    if /i not "!INSTALL_VC!"=="N" (
         winget install --id Microsoft.VCRedist.2015+.x64 -e --accept-package-agreements --accept-source-agreements
+        if errorlevel 1 (
+            echo   [WARN] winget install failed. Download VC++ 2015-2022 x64 Redistributable from Microsoft manually.
+        )
     )
 ) else (
     echo   VC++ 2015-2022 x64 Redistributable: OK
@@ -130,11 +150,11 @@ if not exist "%SystemRoot%\System32\VCRUNTIME140_1.dll" (
 
 :: 6. Create Desktop shortcut BedrockInjector.lnk
 echo [5/6] Creating Desktop shortcut (BedrockInjector.lnk)...
-powershell -NoProfile -ExecutionPolicy Bypass -Command "$ws = New-Object -ComObject WScript.Shell; $lnk = $ws.CreateShortcut([Environment]::GetFolderPath('Desktop') + '\BedrockInjector.lnk'); $lnk.TargetPath = '%ROOT%\BedrockLauncher.exe'; $lnk.WorkingDirectory = '%ROOT%'; $lnk.Description = 'Launch Minecraft Bedrock with VibrantPT & BedrockLOD'; $lnk.Save()"
+powershell -NoProfile -ExecutionPolicy Bypass -Command "$ws = New-Object -ComObject WScript.Shell; $lnk = $ws.CreateShortcut([Environment]::GetFolderPath('Desktop') + '\BedrockInjector.lnk'); $lnk.TargetPath = Join-Path $env:ROOT 'BedrockLauncher.exe'; $lnk.WorkingDirectory = $env:ROOT; $lnk.Description = 'Launch Minecraft Bedrock with VibrantPT & BedrockLOD'; $lnk.Save()"
 
 :: 7. Launch BedrockLauncher.exe
 echo [6/6] Launching BedrockLauncher.exe...
-start "" "%ROOT%\BedrockLauncher.exe"
+start "" "!ROOT!\BedrockLauncher.exe"
 endlocal
 exit /b 0
 """
@@ -209,9 +229,13 @@ def assert_portable_text(path: Path) -> None:
 def do_git_release(tag: str) -> None:
     print(f"[release] Executing --git-release for tag {tag}...")
     for name, repo in REPOS.items():
-        st = run_cmd(["git", "status", "--porcelain"], cwd=repo).stdout.strip()
+        st = run_cmd(["git", "status", "--porcelain", "-uall"], cwd=repo).stdout.strip()
         if st:
             raise SystemExit(f"[ERROR] Repo {name} has uncommitted changes; aborting --git-release:\n{st}")
+        if name != "VibrantPT":
+            br = run_cmd(["git", "rev-parse", "--abbrev-ref", "HEAD"], cwd=repo).stdout.strip()
+            if br != "main":
+                raise SystemExit(f"[ERROR] Repo {name} is on branch '{br}', expected 'main' for --git-release.")
 
     # Merge VibrantPT refactor/vibrantpt-interop -> main
     vpt = REPOS["VibrantPT"]
@@ -221,9 +245,9 @@ def do_git_release(tag: str) -> None:
         run_cmd(["git", "merge", "--no-ff", cur_branch, "-m", f"Merge {cur_branch} into main for {tag}"], cwd=vpt)
 
     for name, repo in REPOS.items():
-        run_cmd(["git", "tag", "-f", tag], cwd=repo)
+        run_cmd(["git", "tag", "-f", "--", tag], cwd=repo)
         run_cmd(["git", "push", "origin", "main"], cwd=repo)
-        run_cmd(["git", "push", "origin", tag], cwd=repo)
+        run_cmd(["git", "push", "origin", "refs/tags/" + tag], cwd=repo)
         sha = run_cmd(["git", "rev-parse", "--short", "HEAD"], cwd=repo).stdout.strip()
         print(f"  [git] {name} main + {tag} pushed @ {sha}")
 
@@ -236,12 +260,19 @@ def main() -> int:
     args = ap.parse_args()
 
     tag = args.tag.strip()
-    if not tag:
-        raise SystemExit("[ERROR] --tag must be non-empty.")
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", tag) or ".." in tag:
+        raise SystemExit(f"[ERROR] Invalid --tag '{tag}'. Expected alphanumeric/._- (1..64 chars, no '..').")
+
+    # 0. Verify ABI guards before packaging
+    for repo_name in ("VibrantPT", "BedrockLOD"):
+        abi_script = REPOS[repo_name] / "tools" / "check_abi.py"
+        if abi_script.is_file():
+            res = run_cmd([sys.executable, str(abi_script)], cwd=REPOS[repo_name])
+            print(res.stdout.strip())
 
     # 1. Verify built-vs-staged SHA-256 parity across all 6 binaries
     print("[release] Verifying built == staged SHA-256 parity across all 6 binaries...")
-    staged_hashes: list[tuple[str, str]] = []
+    staged_hashes: dict[str, str] = {}
     for built, staged, arc in BINARY_PARITY:
         if not built.is_file():
             raise SystemExit(f"[ERROR] Missing built binary: {built}")
@@ -251,7 +282,7 @@ def main() -> int:
         hs = sha256_file(staged)
         if hb != hs:
             raise SystemExit(f"[ERROR] Built vs staged SHA-256 mismatch for {arc}: built={hb} staged={hs}")
-        staged_hashes.append((arc, hs))
+        staged_hashes[arc] = hs
         print(f"  OK {arc:34s} SHA256={hs}")
 
     # 2. Verify all 8 Streamline / NGX DLLs
@@ -285,40 +316,55 @@ def main() -> int:
                     assert_portable_text(f)
                 portable_files.append((f, f"VibrantPT/{f.relative_to(vpt_rt).as_posix()}"))
 
-    # 4. Build ZIP + SHA256SUMS.txt
+    # 4. Build ZIP atomically + SHA256SUMS.txt
     RELEASES_DIR.mkdir(parents=True, exist_ok=True)
     zip_path = RELEASES_DIR / f"BedrockInjector-Suite-{tag}-win64.zip"
+    tmp_zip  = RELEASES_DIR / f".BedrockInjector-Suite-{tag}-win64.zip.tmp.{os.getpid()}"
     sums_path = RELEASES_DIR / "SHA256SUMS.txt"
 
     arc_entries: list[tuple[str, str]] = []
-    with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
-        for _, staged, arc in BINARY_PARITY:
-            zf.write(staged, arc)
-            arc_entries.append((arc, sha256_file(staged)))
-        for dll in STREAMLINE_DLLS:
-            p = vpt_rt / dll
-            arc = f"VibrantPT/{dll}"
-            zf.write(p, arc)
-            arc_entries.append((arc, sha256_file(p)))
-        for fp, arc in portable_files:
-            zf.write(fp, arc)
-            arc_entries.append((arc, sha256_file(fp)))
+    try:
+        with zipfile.ZipFile(tmp_zip, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
+            for _, staged, arc in BINARY_PARITY:
+                data = staged.read_bytes()
+                h = hashlib.sha256(data).hexdigest().upper()
+                if h != staged_hashes[arc]:
+                    raise SystemExit(f"[ERROR] Staged binary changed mid-package: {arc}")
+                zf.writestr(arc, data)
+                arc_entries.append((arc, h))
+            for dll in STREAMLINE_DLLS:
+                p = vpt_rt / dll
+                arc = f"VibrantPT/{dll}"
+                data = p.read_bytes()
+                zf.writestr(arc, data)
+                arc_entries.append((arc, hashlib.sha256(data).hexdigest().upper()))
+            for fp, arc in portable_files:
+                data = fp.read_bytes()
+                zf.writestr(arc, data)
+                arc_entries.append((arc, hashlib.sha256(data).hexdigest().upper()))
 
-        manifest_bytes = (json.dumps(PORTABLE_MANIFEST, indent=2) + "\n").encode("utf-8")
-        zf.writestr("bedrock_mods.json", manifest_bytes)
-        arc_entries.append(("bedrock_mods.json", hashlib.sha256(manifest_bytes).hexdigest().upper()))
+            manifest_bytes = (json.dumps(PORTABLE_MANIFEST, indent=2) + "\n").encode("utf-8")
+            zf.writestr("bedrock_mods.json", manifest_bytes)
+            arc_entries.append(("bedrock_mods.json", hashlib.sha256(manifest_bytes).hexdigest().upper()))
 
-        setup_bytes = SETUP_AND_LAUNCH_BAT.replace("\n", "\r\n").encode("utf-8")
-        zf.writestr("Setup-And-Launch.bat", setup_bytes)
-        arc_entries.append(("Setup-And-Launch.bat", hashlib.sha256(setup_bytes).hexdigest().upper()))
+            setup_bytes = SETUP_AND_LAUNCH_BAT.replace("\n", "\r\n").encode("utf-8")
+            zf.writestr("Setup-And-Launch.bat", setup_bytes)
+            arc_entries.append(("Setup-And-Launch.bat", hashlib.sha256(setup_bytes).hexdigest().upper()))
 
-        readme_bytes = README_INSTALL_TXT.replace("\n", "\r\n").encode("utf-8")
-        zf.writestr("README_INSTALL.txt", readme_bytes)
-        arc_entries.append(("README_INSTALL.txt", hashlib.sha256(readme_bytes).hexdigest().upper()))
+            readme_bytes = README_INSTALL_TXT.replace("\n", "\r\n").encode("utf-8")
+            zf.writestr("README_INSTALL.txt", readme_bytes)
+            arc_entries.append(("README_INSTALL.txt", hashlib.sha256(readme_bytes).hexdigest().upper()))
 
-        # Ensure empty logs/ & lod_cache/ placeholders are cleanly structured (no .sqlite/.log leaked)
-        zf.writestr("logs/.keep", b"")
-        zf.writestr("lod_cache/.keep", b"")
+            # Ensure empty logs/ & lod_cache/ placeholders are cleanly structured (no .sqlite/.log leaked)
+            empty_sha = hashlib.sha256(b"").hexdigest().upper()
+            for keep_arc in ("logs/.keep", "lod_cache/.keep"):
+                zf.writestr(keep_arc, b"")
+                arc_entries.append((keep_arc, empty_sha))
+        os.replace(tmp_zip, zip_path)
+    except Exception:
+        if tmp_zip.exists():
+            tmp_zip.unlink(missing_ok=True)
+        raise
 
     zip_sha = sha256_file(zip_path)
     zip_mb = zip_path.stat().st_size / (1024.0 * 1024.0)
@@ -330,7 +376,9 @@ def main() -> int:
     ]
     for arc, h in arc_entries:
         sum_lines.append(f"{h}  {arc}")
-    sums_path.write_text("\n".join(sum_lines) + "\n", encoding="utf-8")
+    tmp_sums = RELEASES_DIR / f".SHA256SUMS.txt.tmp.{os.getpid()}"
+    tmp_sums.write_text("\n".join(sum_lines) + "\n", encoding="utf-8")
+    os.replace(tmp_sums, sums_path)
 
     print(f"[release] Packaged {zip_path} ({zip_mb:.2f} MB, {len(arc_entries)} files)")
     print(f"[release] ZIP SHA-256: {zip_sha}")

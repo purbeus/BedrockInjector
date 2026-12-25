@@ -72,20 +72,28 @@ struct HostOffsets {
 HMODULE               g_SelfModule = nullptr;
 std::filesystem::path g_DllDir;
 std::filesystem::path g_LogsDir;
-char                  g_LogPathA[MAX_PATH]{ "bedrockinjector.log" };
-char                  g_CrashPathA[MAX_PATH]{ "bedrockinjector_crash.log" };
+wchar_t               g_LogPathW[MAX_PATH]{ L"bedrockinjector.log" };
+wchar_t               g_CrashPathW[MAX_PATH]{ L"bedrockinjector_crash.log" };
 std::mutex            g_LogMutex;
 HANDLE                g_LogHandle = INVALID_HANDLE_VALUE;
 PVOID                 g_VehHandle = nullptr;
 std::atomic<uint32_t> g_CrashEntries{ 0u };
 HostOffsets           g_Off{};
 
+struct CachedModRange {
+    uintptr_t base = 0u;
+    uintptr_t end  = 0u;
+    char      name[32]{};
+};
+CachedModRange        g_VehModRanges[8]{};
+std::atomic<uint32_t> g_VehModRangeCount{ 0u };
+
 thread_local int g_HostSehProbeDepth = 0;
 
 SRWLOCK               g_GenLock = SRWLOCK_INIT;
 void*                 g_OwGenPtr = nullptr;
 const void*           g_OwBiomeSrcPtr = nullptr;
-uint64_t              g_LoggedSampleEpoch = 0ull;
+std::atomic<uint64_t> g_LoggedSampleEpoch{ 0ull };
 
 std::atomic<int32_t>  g_ActiveDimId{ -1 };
 std::atomic<bool>     g_WorldActive{ false };
@@ -127,6 +135,26 @@ bool IsReadableUserMemory(const void* ptr, size_t bytes, size_t alignMask = 0u) 
     return (addr + bytes) <= end;
 }
 
+void RegisterVehModRange(HMODULE hMod, const char* tag) noexcept {
+    if (hMod == nullptr || tag == nullptr) return;
+    const auto* base = reinterpret_cast<const uint8_t*>(hMod);
+    const auto* dos  = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
+    if (dos->e_magic != IMAGE_DOS_SIGNATURE) return;
+    const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(base + dos->e_lfanew);
+    if (nt->Signature != IMAGE_NT_SIGNATURE) return;
+    const uintptr_t modBase = reinterpret_cast<uintptr_t>(hMod);
+    const uintptr_t modEnd  = modBase + static_cast<uintptr_t>(nt->OptionalHeader.SizeOfImage);
+    const uint32_t cur = g_VehModRangeCount.load(std::memory_order_acquire);
+    for (uint32_t i = 0u; i < cur && i < 8u; ++i) {
+        if (g_VehModRanges[i].base == modBase) return;
+    }
+    if (cur >= 8u) return;
+    g_VehModRanges[cur].base = modBase;
+    g_VehModRanges[cur].end  = modEnd;
+    std::snprintf(g_VehModRanges[cur].name, sizeof(g_VehModRanges[cur].name), "%s", tag);
+    g_VehModRangeCount.store(cur + 1u, std::memory_order_release);
+}
+
 void InitDirectories() noexcept {
     wchar_t buf[MAX_PATH]{};
     const DWORD n = ::GetModuleFileNameW(g_SelfModule, buf, MAX_PATH);
@@ -142,18 +170,22 @@ void InitDirectories() noexcept {
         g_LogsDir = localLogs;
         std::filesystem::create_directories(g_LogsDir, ec);
     }
-    const std::string dirA = g_LogsDir.string();
-    const bool sep = (!dirA.empty() && (dirA.back() == '\\' || dirA.back() == '/'));
-    std::snprintf(g_LogPathA, sizeof(g_LogPathA), "%s%sbedrockinjector.log", dirA.c_str(), sep ? "" : "\\");
-    std::snprintf(g_CrashPathA, sizeof(g_CrashPathA), "%s%sbedrockinjector_crash.log", dirA.c_str(), sep ? "" : "\\");
+    auto copyWidePath = [](const std::filesystem::path& p, wchar_t* dst, size_t dstCap) noexcept {
+        const std::wstring w = p.wstring();
+        const size_t cp = (w.size() + 1u <= dstCap) ? w.size() : (dstCap - 1u);
+        std::memcpy(dst, w.data(), cp * sizeof(wchar_t));
+        dst[cp] = L'\0';
+    };
+    copyWidePath(g_LogsDir / L"bedrockinjector.log", g_LogPathW, MAX_PATH);
+    copyWidePath(g_LogsDir / L"bedrockinjector_crash.log", g_CrashPathW, MAX_PATH);
 }
 
 void WriteUnifiedLog(const char* modTag, const char* level, const char* msg) noexcept {
     if (msg == nullptr) return;
     std::lock_guard<std::mutex> lk(g_LogMutex);
     if (g_LogHandle == INVALID_HANDLE_VALUE) {
-        g_LogHandle = ::CreateFileA(
-            g_LogPathA, FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE,
+        g_LogHandle = ::CreateFileW(
+            g_LogPathW, FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE,
             nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr
         );
     }
@@ -184,7 +216,7 @@ void HostLogFmt(const char* lvl, const char* fmt, ...) noexcept {
     WriteUnifiedLog("HOST", lvl, buf);
 }
 
-// Unified VEH handler across all 3 DLLs (zero heap/std::string allocations, capped at 32 entries)
+// Unified VEH handler across all 3 DLLs (zero loader-lock calls, zero heap allocations, capped at 32 entries)
 LONG CALLBACK HostVehHandler(PEXCEPTION_POINTERS ep) noexcept {
     if (g_HostSehProbeDepth > 0) return EXCEPTION_CONTINUE_SEARCH;
     if (ep == nullptr || ep->ExceptionRecord == nullptr) return EXCEPTION_CONTINUE_SEARCH;
@@ -198,14 +230,17 @@ LONG CALLBACK HostVehHandler(PEXCEPTION_POINTERS ep) noexcept {
     const uint32_t entryIdx = g_CrashEntries.fetch_add(1u, std::memory_order_relaxed);
     if (entryIdx >= 32u) return EXCEPTION_CONTINUE_SEARCH;
 
-    const void* addr = ep->ExceptionRecord->ExceptionAddress;
-    HMODULE hMod = nullptr;
-    char modA[MAX_PATH] = "<unknown>";
-    uintptr_t rva = 0u;
-    if (::GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                             static_cast<LPCSTR>(addr), &hMod) && hMod != nullptr) {
-        rva = reinterpret_cast<uintptr_t>(addr) - reinterpret_cast<uintptr_t>(hMod);
-        ::GetModuleFileNameA(hMod, modA, MAX_PATH);
+    // S-05: Match RIP lock-free against startup-cached module address ranges (NEVER call GetModuleHandleExA/GetModuleFileNameA in VEH!)
+    const uintptr_t addr = reinterpret_cast<uintptr_t>(ep->ExceptionRecord->ExceptionAddress);
+    const char* modName = "<unknown>";
+    uintptr_t rva = addr;
+    const uint32_t rangeCount = g_VehModRangeCount.load(std::memory_order_acquire);
+    for (uint32_t i = 0u; i < rangeCount && i < 8u; ++i) {
+        if (addr >= g_VehModRanges[i].base && addr < g_VehModRanges[i].end) {
+            modName = g_VehModRanges[i].name;
+            rva     = addr - g_VehModRanges[i].base;
+            break;
+        }
     }
 
     uintptr_t rip = 0u, rsp = 0u, rax = 0u, rcx = 0u, rdx = 0u, r8 = 0u, r9 = 0u;
@@ -221,8 +256,8 @@ LONG CALLBACK HostVehHandler(PEXCEPTION_POINTERS ep) noexcept {
     const ULONG_PTR info0 = (ep->ExceptionRecord->NumberParameters > 0u) ? ep->ExceptionRecord->ExceptionInformation[0] : 0u;
     const ULONG_PTR info1 = (ep->ExceptionRecord->NumberParameters > 1u) ? ep->ExceptionRecord->ExceptionInformation[1] : 0u;
 
-    HANDLE hFile = ::CreateFileA(
-        g_CrashPathA, FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE,
+    HANDLE hFile = ::CreateFileW(
+        g_CrashPathW, FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE,
         nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr
     );
     if (hFile != INVALID_HANDLE_VALUE) {
@@ -236,7 +271,7 @@ LONG CALLBACK HostVehHandler(PEXCEPTION_POINTERS ep) noexcept {
             st.wHour, st.wMinute, st.wSecond, st.wMilliseconds,
             entryIdx + 1u, static_cast<unsigned long>(::GetCurrentThreadId()),
             static_cast<unsigned long>(code),
-            static_cast<unsigned long long>(rip), modA, static_cast<unsigned long long>(rva),
+            static_cast<unsigned long long>(rip), modName, static_cast<unsigned long long>(rva),
             static_cast<unsigned long long>(rcx), static_cast<unsigned long long>(rdx),
             static_cast<unsigned long long>(r8), static_cast<unsigned long long>(r9),
             static_cast<unsigned long long>(rax), static_cast<unsigned long long>(rsp),
@@ -252,7 +287,16 @@ LONG CALLBACK HostVehHandler(PEXCEPTION_POINTERS ep) noexcept {
     return EXCEPTION_CONTINUE_SEARCH;
 }
 
-bool ComputeHostPeKey(uintptr_t& outBase, std::string& outKey) noexcept {
+bool ComputeHostPeKeyAndBounds(
+    uintptr_t&   outBase,
+    std::string& outKey,
+    uintptr_t&   outImageSize,
+    uintptr_t&   outTextStart,
+    uintptr_t&   outTextEnd
+) noexcept {
+    outImageSize = 0u;
+    outTextStart = 0u;
+    outTextEnd   = 0u;
     HMODULE exe = ::GetModuleHandleW(nullptr);
     if (exe == nullptr) return false;
     outBase = reinterpret_cast<uintptr_t>(exe);
@@ -261,6 +305,18 @@ bool ComputeHostPeKey(uintptr_t& outBase, std::string& outKey) noexcept {
     const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(
         reinterpret_cast<const uint8_t*>(exe) + dos->e_lfanew);
     if (nt->Signature != IMAGE_NT_SIGNATURE) return false;
+    outImageSize = static_cast<uintptr_t>(nt->OptionalHeader.SizeOfImage);
+
+    const IMAGE_SECTION_HEADER* sec = IMAGE_FIRST_SECTION(nt);
+    for (WORD i = 0u; i < nt->FileHeader.NumberOfSections; ++i) {
+        if ((sec[i].Characteristics & IMAGE_SCN_MEM_EXECUTE) != 0u) {
+            const uintptr_t sBeg = static_cast<uintptr_t>(sec[i].VirtualAddress);
+            const uintptr_t sEnd = sBeg + static_cast<uintptr_t>(std::max(sec[i].Misc.VirtualSize, sec[i].SizeOfRawData));
+            if (outTextStart == 0u || sBeg < outTextStart) outTextStart = sBeg;
+            if (sEnd > outTextEnd) outTextEnd = sEnd;
+        }
+    }
+
     char buf[32]{};
     std::snprintf(buf, sizeof(buf), "%08X_%08X",
                   static_cast<unsigned>(nt->FileHeader.TimeDateStamp),
@@ -300,7 +356,8 @@ bool ParseU32Field(const std::string& blk, const char* key, uint32_t& outVal) {
 }
 
 bool LoadHostOffsets() {
-    if (!ComputeHostPeKey(g_Off.moduleBase, g_Off.peKey)) return false;
+    uintptr_t imageSize = 0u, textStart = 0u, textEnd = 0u;
+    if (!ComputeHostPeKeyAndBounds(g_Off.moduleBase, g_Off.peKey, imageSize, textStart, textEnd)) return false;
 
     std::vector<std::filesystem::path> cands = {
         g_DllDir / L"offsets.json",
@@ -367,9 +424,23 @@ bool LoadHostOffsets() {
     ParseU32Field(blk, "biomeIdOffset", g_Off.biomeIdOffset);
     ParseU32Field(blk, "biomeNameOffset", g_Off.biomeNameOffset);
 
-    g_Off.verified = (g_Off.rvaOwGenCtor != 0u && g_Off.rvaOwGenDtor != 0u && g_Off.rvaOwGenPrelimSurf != 0u);
-    HostLogFmt("INFO", "[HostOffsets] PE=%s verified=%d (owGenCtor=0x%llX owGenDtor=0x%llX prelimSurf=0x%llX targetPt=0x%llX rtree=0x%llX) from %ls",
+    // S-02: Validate all loaded code RVAs strictly lie within host executable (.text) bounds
+    auto inText = [&](uintptr_t rva) noexcept -> bool {
+        return rva != 0u && textEnd > textStart && rva >= textStart && rva < textEnd;
+    };
+    auto inImage = [&](uintptr_t rva) noexcept -> bool {
+        return rva != 0u && rva < imageSize;
+    };
+    if (g_Off.rvaSampleTargetPoint != 0u && !inText(g_Off.rvaSampleTargetPoint)) g_Off.rvaSampleTargetPoint = 0u;
+    if (g_Off.rvaRTreeSearch != 0u && !inText(g_Off.rvaRTreeSearch)) g_Off.rvaRTreeSearch = 0u;
+    if (g_Off.rvaLevelDataGetValue != 0u && !inText(g_Off.rvaLevelDataGetValue)) g_Off.rvaLevelDataGetValue = 0u;
+    if (g_Off.rvaGenKey != 0u && !inImage(g_Off.rvaGenKey)) g_Off.rvaGenKey = 0u;
+    if (g_Off.rvaSpawnKey != 0u && !inImage(g_Off.rvaSpawnKey)) g_Off.rvaSpawnKey = 0u;
+
+    g_Off.verified = inText(g_Off.rvaOwGenCtor) && inText(g_Off.rvaOwGenDtor) && inText(g_Off.rvaOwGenPrelimSurf);
+    HostLogFmt("INFO", "[HostOffsets] PE=%s verified=%d text=[0x%llX..0x%llX] (owGenCtor=0x%llX owGenDtor=0x%llX prelimSurf=0x%llX targetPt=0x%llX rtree=0x%llX) from %ls",
                g_Off.peKey.c_str(), g_Off.verified ? 1 : 0,
+               static_cast<unsigned long long>(textStart), static_cast<unsigned long long>(textEnd),
                static_cast<unsigned long long>(g_Off.rvaOwGenCtor),
                static_cast<unsigned long long>(g_Off.rvaOwGenDtor),
                static_cast<unsigned long long>(g_Off.rvaOwGenPrelimSurf),
@@ -552,7 +623,7 @@ void* __fastcall DetourOwGenCtor(void* self, void* dim, uint64_t seed, void* bio
         ::AcquireSRWLockExclusive(&g_GenLock);
         g_OwGenPtr          = ret;
         g_OwBiomeSrcPtr     = bs;
-        g_LoggedSampleEpoch = 0ull;
+        g_LoggedSampleEpoch.store(0ull, std::memory_order_release);
         ::ReleaseSRWLockExclusive(&g_GenLock);
 
         {
@@ -574,7 +645,7 @@ void* __fastcall DetourOwGenDtor(void* self, uint32_t flags) {
     if (g_OwGenPtr == self) {
         g_OwGenPtr          = nullptr;
         g_OwBiomeSrcPtr     = nullptr;
-        g_LoggedSampleEpoch = 0ull;
+        g_LoggedSampleEpoch.store(0ull, std::memory_order_release);
         cleared = true;
     }
     ::ReleaseSRWLockExclusive(&g_GenLock);
@@ -693,27 +764,28 @@ void ClassifyBiomeSurface(
     }
     if (has("mangrove")) {
         outClass = BEDROCK_SURFACE_MUD;
-        outRgb24 = 0x4E6A36u;
+        outRgb24 = 0x6A7039u;
         return;
     }
     if (has("mega_taiga") || has("redwood") || has("old_growth_pine") || has("old_growth_spruce")) {
         outClass = BEDROCK_SURFACE_PODZOL;
-        outRgb24 = 0x685838u;
+        outRgb24 = 0x74562Eu;
         return;
     }
 
+    // Accurate Bedrock biome grass saturation across the 8ch seam (matches BlockColorTable.h & live VibrantPT biome tint)
     outClass = BEDROCK_SURFACE_GRASS;
-    if (has("savanna"))                           outRgb24 = 0xA8A452u;
-    else if (has("jungle") || has("bamboo"))      outRgb24 = 0x4EAD35u;
-    else if (has("swamp"))                        outRgb24 = 0x56683Au;
-    else if (has("taiga") || has("spruce"))       outRgb24 = 0x668D60u;
-    else if (has("birch"))                        outRgb24 = 0x76A454u;
-    else if (has("dark_forest") || has("roofed")) outRgb24 = 0x487638u;
-    else if (has("cherry"))                       outRgb24 = 0x98B85Cu;
-    else if (has("pale_garden"))                  outRgb24 = 0x72786Au;
-    else if (has("meadow"))                       outRgb24 = 0x6AA65Au;
-    else if (has("forest"))                       outRgb24 = 0x68A248u;
-    else                                          outRgb24 = 0x79AE4Eu;
+    if (has("savanna"))                           outRgb24 = 0xBFB755u;
+    else if (has("jungle") || has("bamboo"))      outRgb24 = 0x59C93Cu;
+    else if (has("swamp"))                        outRgb24 = 0x6A7039u;
+    else if (has("taiga") || has("spruce"))       outRgb24 = 0x86B783u;
+    else if (has("birch"))                        outRgb24 = 0x88BB67u;
+    else if (has("dark_forest") || has("roofed")) outRgb24 = 0x507A32u;
+    else if (has("cherry"))                       outRgb24 = 0xB6DB61u;
+    else if (has("pale_garden"))                  outRgb24 = 0x778272u;
+    else if (has("meadow"))                       outRgb24 = 0x83BB6Du;
+    else if (has("forest"))                       outRgb24 = 0x79C05Au;
+    else                                          outRgb24 = 0x91BD59u;
 }
 
 struct StdOptionalShort {
@@ -1090,8 +1162,7 @@ int32_t Api_SampleTerrainGrid(
         }
     }
 
-    const bool logFirst = (validCount > 0u && g_LoggedSampleEpoch != startEpoch);
-    if (logFirst) g_LoggedSampleEpoch = startEpoch;
+    const bool logFirst = (validCount > 0u) && (g_LoggedSampleEpoch.exchange(startEpoch, std::memory_order_acq_rel) != startEpoch);
     ::ReleaseSRWLockShared(&g_GenLock);
 
     if (logFirst) {
@@ -1179,7 +1250,18 @@ static const BedrockHostApiV1 g_HostApiTable = {
 
 DWORD WINAPI HostInitThread(LPVOID) {
     if (g_Initialized.exchange(true, std::memory_order_acq_rel)) return 0u;
+    // S-06: Pin BedrockInjector.dll for process lifetime to prevent DLL_PROCESS_DETACH loader-lock UAF
+    if (g_SelfModule != nullptr) {
+        HMODULE hPinned = nullptr;
+        ::GetModuleHandleExW(
+            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
+            reinterpret_cast<LPCWSTR>(g_SelfModule),
+            &hPinned
+        );
+    }
     InitDirectories();
+    RegisterVehModRange(::GetModuleHandleW(nullptr), "Minecraft.Windows.exe");
+    RegisterVehModRange(g_SelfModule, "BedrockInjector.dll");
     g_VehHandle = ::AddVectoredExceptionHandler(1u, HostVehHandler);
     HostLogFmt("INFO", "=== BedrockInjector.dll Host Runtime v1.2 starting (PID=%lu) ===", ::GetCurrentProcessId());
 
@@ -1211,6 +1293,12 @@ DWORD WINAPI HostInitThread(LPVOID) {
 
 extern "C" __declspec(dllexport) const BedrockHostApiV1* BedrockInjector_QueryHostApiV1(uint32_t abiVersion) {
     if (abiVersion != BEDROCK_HOST_API_ABI_V1) return nullptr;
+    if (HMODULE hVpt = ::GetModuleHandleW(L"VibrantPT.dll")) {
+        bedrockinjector::host::RegisterVehModRange(hVpt, "VibrantPT.dll");
+    }
+    if (HMODULE hLod = ::GetModuleHandleW(L"BedrockLOD.dll")) {
+        bedrockinjector::host::RegisterVehModRange(hLod, "BedrockLOD.dll");
+    }
     return &bedrockinjector::host::g_HostApiTable;
 }
 

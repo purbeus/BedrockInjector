@@ -10,29 +10,39 @@ import subprocess
 from collections import Counter
 from pathlib import Path
 
-RT_DIR   = Path(r"C:\Users\kaize\Documents\Projects\BedrockRuntime")
-INJ_DIR  = Path(r"C:\Users\kaize\Documents\Projects\BedrockInjector")
-BLOD_DIR = Path(r"C:\Users\kaize\Documents\Projects\BedrockLOD")
-VPT_DIR  = Path(r"C:\Users\kaize\Documents\Projects\VibrantPT")
+PROJECTS_ROOT = Path(__file__).resolve().parent.parent.parent
+RT_DIR   = PROJECTS_ROOT / "BedrockRuntime"
+INJ_DIR  = PROJECTS_ROOT / "BedrockInjector"
+BLOD_DIR = PROJECTS_ROOT / "BedrockLOD"
+VPT_DIR  = PROJECTS_ROOT / "VibrantPT"
 
-OUT_DIR = INJ_DIR / "docs" / "audits"
-OUT_DIR.mkdir(parents=True, exist_ok=True)
+OUT_DIR  = INJ_DIR / "docs" / "audits"
 OUT_PATH = OUT_DIR / "bedrock_audit_latest.txt"
 
-lines = ["=== BEDROCKINJECTOR + VIBRANTPT + BEDROCKLOD UNIFIED AUDIT ==="]
+lines: list[str] = []
 
 
 def add(s: str = "") -> None:
     lines.append(s)
 
 
-def dump_text_smart(path: Path, head_n: int = 80, tail_n: int = 240, include_warn_err: bool = False) -> None:
+def safe_read_lines(path: Path) -> list[str] | None:
+    try:
+        return path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError as e:
+        add(f"(unreadable: {e})")
+        return None
+
+
+def dump_text_smart(path: Path, head_n: int = 80, tail_n: int = 240, include_warn_err: bool = False, preloaded: list[str] | None = None) -> None:
     add("")
     add(f"=== LOG/CFG: {path} ===")
     if not path.is_file():
         add("(missing)")
         return
-    fl = path.read_text(encoding="utf-8", errors="replace").splitlines()
+    fl = preloaded if preloaded is not None else safe_read_lines(path)
+    if fl is None:
+        return
     add(f"total_lines={len(fl)}")
     if len(fl) <= head_n + tail_n:
         lines.extend(fl)
@@ -61,21 +71,28 @@ def dump_hitch_digest(path: Path) -> None:
     rows = []
     hitch_events = []
     header = []
-    with path.open("r", encoding="utf-8", errors="replace") as f:
-        for raw_line in f:
-            line = raw_line.strip()
-            if not line:
-                continue
-            if line.startswith("[Hitch]") or line.startswith("["):
-                hitch_events.append(line)
-                continue
-            row = next(csv.reader([line]))
-            if not row:
-                continue
-            if not header and ("present_ms" in row or "frame" in row[0].lower()):
-                header = [c.strip() for c in row]
-                continue
-            rows.append(row)
+    try:
+        with path.open("r", encoding="utf-8", errors="replace") as f:
+            for raw_line in f:
+                line = raw_line.replace("\x00", "").strip()
+                if not line:
+                    continue
+                if line.startswith("[Hitch]") or line.startswith("["):
+                    hitch_events.append(line)
+                    continue
+                try:
+                    row = next(csv.reader([line]), None)
+                except csv.Error:
+                    continue
+                if not row:
+                    continue
+                if not header and ("present_ms" in row or "frame" in row[0].lower()):
+                    header = [c.strip() for c in row]
+                    continue
+                rows.append(row)
+    except OSError as e:
+        add(f"(unreadable: {e})")
+        return
     add(f"total_data_rows={len(rows)}  hitch_event_lines={len(hitch_events)}")
     if not rows:
         if hitch_events:
@@ -103,9 +120,12 @@ def dump_hitch_digest(path: Path) -> None:
             pms = float(r[pres_idx])
         except ValueError:
             continue
-        culp = r[culprit_idx].strip() if (culprit_idx >= 0 and culprit_idx < len(r)) else (r[-1].strip() if r else "")
-        if culp and not culp.startswith("["):
-            culprits[culp] += 1
+        if not math.isfinite(pms):
+            continue
+        if culprit_idx >= 0 and culprit_idx < len(r):
+            culp = r[culprit_idx].strip()
+            if culp and not culp.startswith("["):
+                culprits[culp] += 1
         parsed.append((pms, idx + 1, r))
 
     if not parsed:
@@ -151,7 +171,9 @@ def dump_calibration_summary(path: Path) -> None:
     if not path.is_file():
         add("(missing)")
         return
-    fl = path.read_text(encoding="utf-8", errors="replace").splitlines()
+    fl = safe_read_lines(path)
+    if fl is None:
+        return
     add(f"total_lines={len(fl)}")
     keys = ("[BLAS_STAGE_FAIL]", "[RD_FRONTEND]", "[RESIZE_DIAG]", "[WORLD_RESET]", "vram_mb=")
     counts = {k: sum(1 for ln in fl if k in ln) for k in keys}
@@ -176,7 +198,9 @@ def dump_src(path: Path, start_ln: int = 1, end_ln: int = 240) -> None:
     if not path.is_file():
         add("(missing)")
         return
-    fl = path.read_text(encoding="utf-8", errors="replace").splitlines()
+    fl = safe_read_lines(path)
+    if fl is None:
+        return
     s = max(1, start_ln)
     e = min(len(fl), end_ln) if end_ln > 0 else len(fl)
     add(f"lines={s}..{e} / {len(fl)}")
@@ -190,7 +214,9 @@ def grep_src(path: Path, needles, ctx: int = 4, max_hits: int = 24) -> None:
     if not path.is_file():
         add("(missing)")
         return
-    fl = path.read_text(encoding="utf-8", errors="replace").splitlines()
+    fl = safe_read_lines(path)
+    if fl is None:
+        return
     hits = 0
     last_hi = -1
     for i, ln in enumerate(fl):
@@ -210,74 +236,107 @@ def grep_src(path: Path, needles, ctx: int = 4, max_hits: int = 24) -> None:
                 break
 
 
-add("")
-add("--- 1. UNIFIED RUNTIME LOGS, CRASH LOGS, HITCH DIGEST & CONFIGS ---")
-dump_text_smart(RT_DIR / "bedrock_mods.json", 120, 120)
+def main() -> int:
+    OUT_DIR.mkdir(parents=True, exist_ok=True)
+    lines.clear()
+    lines.append("=== BEDROCKINJECTOR + VIBRANTPT + BEDROCKLOD UNIFIED AUDIT ===")
 
-logs_dir = RT_DIR / "logs"
-if logs_dir.is_dir():
-    unified_log = logs_dir / "bedrockinjector.log"
-    unified_mtime = unified_log.stat().st_mtime if unified_log.is_file() else 0.0
+    add("")
+    add("--- 1. UNIFIED RUNTIME LOGS, CRASH LOGS, HITCH DIGEST & CONFIGS ---")
+    dump_text_smart(RT_DIR / "bedrock_mods.json", 120, 120)
 
-    # Highlight [HostGenParity] and SampleGrid OK lines right at the top for instant verification
-    if unified_log.is_file():
-        u_lines = unified_log.read_text(encoding="utf-8", errors="replace").splitlines()
-        parity_hits = [ln for ln in u_lines if ("[HostGenParity]" in ln or "SampleGrid OK" in ln or "World switched:" in ln)]
-        if parity_hits:
-            add("")
-            add("=== HOST WORLDGEN PARITY & WORLD TRANSITIONS ===")
-            lines.extend(parity_hits[:40])
+    logs_dir = RT_DIR / "logs"
+    if logs_dir.is_dir():
+        unified_log = logs_dir / "bedrockinjector.log"
+        unified_mtime = 0.0
+        try:
+            if unified_log.is_file():
+                unified_mtime = unified_log.stat().st_mtime
+        except OSError:
+            pass
 
-    # Unified logs first
-    dump_text_smart(unified_log, 100, 260, include_warn_err=True)
-    dump_text_smart(logs_dir / "bedrockinjector_crash.log", 120, 120)
-    dump_hitch_digest(logs_dir / "vibrantpt_hitch.log")
-    dump_calibration_summary(logs_dir / "vibrantpt_calibration.log")
-    # Settings JSONs & any standalone fallback logs (omit obsolete legacy logs older than bedrockinjector.log)
-    handled = {"bedrockinjector.log", "bedrockinjector_crash.log", "vibrantpt_hitch.log", "vibrantpt_calibration.log"}
-    legacy_dups = {"bedrocklod.log", "vibrantpt_standalone.log", "bedrockinjector_host.log", "bedrocklod_crash.log", "vibrantpt_crash.log"}
-    for fn in sorted(os.listdir(logs_dir)):
-        lo = fn.lower()
-        if lo in handled:
-            continue
-        fp = logs_dir / fn
-        if not fp.is_file() or not lo.endswith((".log", ".json")):
-            continue
-        if lo in legacy_dups and unified_mtime > 0.0 and fp.stat().st_mtime < unified_mtime:
-            continue
-        dump_text_smart(fp, 60, 140, include_warn_err=True)
+        # Read bedrockinjector.log once and highlight [HostGenParity] / SampleGrid OK lines at top
+        u_lines: list[str] | None = None
+        if unified_log.is_file():
+            u_lines = safe_read_lines(unified_log)
+            if u_lines:
+                parity_hits = [ln for ln in u_lines if ("[HostGenParity]" in ln or "SampleGrid OK" in ln or "World switched:" in ln)]
+                if parity_hits:
+                    add("")
+                    add("=== HOST WORLDGEN PARITY & WORLD TRANSITIONS ===")
+                    lines.extend(parity_hits[:40])
 
-add("")
-add("=== LOD CACHE INVENTORY ===")
-cache_dir = RT_DIR / "lod_cache"
-if cache_dir.is_dir():
-    for p in sorted(cache_dir.rglob("*")):
-        if p.is_file():
-            rel = p.relative_to(cache_dir)
-            mb = round(p.stat().st_size / 1048576.0, 2)
-            add(f"  {rel} ({mb} MB)")
+        # Unified logs first
+        dump_text_smart(unified_log, 100, 260, include_warn_err=True, preloaded=u_lines)
+        dump_text_smart(logs_dir / "bedrockinjector_crash.log", 120, 120)
+        dump_hitch_digest(logs_dir / "vibrantpt_hitch.log")
+        dump_calibration_summary(logs_dir / "vibrantpt_calibration.log")
+        # Settings JSONs & any standalone fallback logs (omit obsolete legacy logs older than bedrockinjector.log)
+        handled = {"bedrockinjector.log", "bedrockinjector_crash.log", "vibrantpt_hitch.log", "vibrantpt_calibration.log"}
+        legacy_dups = {"bedrocklod.log", "vibrantpt_standalone.log", "bedrockinjector_host.log", "bedrocklod_crash.log", "vibrantpt_crash.log"}
+        try:
+            log_entries = sorted(os.listdir(logs_dir))
+        except OSError:
+            log_entries = []
+        for fn in log_entries:
+            lo = fn.lower()
+            if lo in handled:
+                continue
+            fp = logs_dir / fn
+            try:
+                if not fp.is_file() or not lo.endswith((".log", ".json")):
+                    continue
+                if lo in legacy_dups and unified_mtime > 0.0 and fp.stat().st_mtime < unified_mtime:
+                    continue
+            except OSError:
+                continue
+            dump_text_smart(fp, 60, 140, include_warn_err=True)
 
-add("")
-add("--- 2. WINDOWS EVENT LOG (EventID 1000, last 3) ---")
-try:
-    r = subprocess.run(
-        ["wevtutil", "qe", "Application", "/q:*[System[(EventID=1000)]]", "/f:text", "/c:3", "/rd:true"],
-        capture_output=True, text=True, timeout=15
-    )
-    add(r.stdout.strip() if r.stdout else "(empty)")
-except Exception as e:
-    add(f"wevtutil err: {e}")
+    add("")
+    add("=== LOD CACHE INVENTORY ===")
+    cache_dir = RT_DIR / "lod_cache"
+    if cache_dir.is_dir():
+        try:
+            for p in sorted(cache_dir.rglob("*")):
+                try:
+                    if p.is_file():
+                        rel = p.relative_to(cache_dir)
+                        mb = round(p.stat().st_size / 1048576.0, 2)
+                        add(f"  {rel} ({mb} MB)")
+                except OSError:
+                    continue
+        except OSError as e:
+            add(f"  (scan error: {e})")
 
-add("")
-add("--- 3. KEY HOST + LOD + SHADER SOURCE EXCERPTS ---")
-dump_src(INJ_DIR / "offsets.json", 1, 120)
-dump_src(INJ_DIR / "src" / "host" / "BedrockHostApiV1.h", 1, 180)
-grep_src(INJ_DIR / "src" / "host" / "HostRuntime.cpp", ["Api_SampleTerrainGrid", "TryExtractLevelMetadataSync", "SampleGrid OK", "HostVehHandler"], ctx=5, max_hits=16)
-grep_src(BLOD_DIR / "mod" / "src" / "lod" / "LodManager.cpp", ["mHostGenGateMutex", "mDirtyLiveDl0Sections", "WorldPollerLoop", "SeederLoop", "World switched"], ctx=5, max_hits=18)
-grep_src(BLOD_DIR / "mod" / "src" / "render" / "HorizonRenderer.cpp", ["mShadowPendingUploads", "HorizonShadow", "HorizonStats", "RecordLodPasses"], ctx=5, max_hits=16)
-grep_src(VPT_DIR / "mod" / "shaders" / "translucent_composite.hlsl", ["ShadeReflHitT", "isFoliage", "TraceShadowVisibility"], ctx=5, max_hits=12)
-grep_src(VPT_DIR / "mod" / "shaders" / "composite_shared.hlsli", ["LookupCacheAtWorldHit", "isFoliage", "ApplyOutdoorFog"], ctx=5, max_hits=12)
-grep_src(VPT_DIR / "mod" / "src" / "dxr" / "AccelerationStructureManager.cpp", ["vertPoolBytes", "VertexUsedBytes", "Evict"], ctx=4, max_hits=12)
+    add("")
+    add("--- 2. WINDOWS EVENT LOG (EventID 1000, last 3) ---")
+    try:
+        r = subprocess.run(
+            ["wevtutil", "qe", "Application", "/q:*[System[(EventID=1000)]]", "/f:text", "/c:3", "/rd:true"],
+            capture_output=True, text=True, timeout=15
+        )
+        if r.returncode != 0:
+            add(f"(wevtutil rc={r.returncode}: {(r.stderr or '').strip()})")
+        else:
+            add(r.stdout.strip() if r.stdout else "(empty)")
+    except Exception as e:
+        add(f"wevtutil err: {e}")
 
-OUT_PATH.write_text("\n".join(lines) + "\n", encoding="utf-8")
-print(f"WROTE {OUT_PATH} ({OUT_PATH.stat().st_size / 1024.0:.1f} KB, {len(lines)} lines)")
+    add("")
+    add("--- 3. KEY HOST + LOD + SHADER SOURCE EXCERPTS ---")
+    dump_src(INJ_DIR / "offsets.json", 1, 120)
+    dump_src(INJ_DIR / "src" / "host" / "BedrockHostApiV1.h", 1, 180)
+    grep_src(INJ_DIR / "src" / "host" / "HostRuntime.cpp", ["Api_SampleTerrainGrid", "TryExtractLevelMetadataSync", "SampleGrid OK", "HostVehHandler"], ctx=5, max_hits=16)
+    grep_src(BLOD_DIR / "mod" / "src" / "lod" / "LodManager.cpp", ["mHostGenGateMutex", "mDirtyLiveDl0Sections", "WorldPollerLoop", "SeederLoop", "World switched"], ctx=5, max_hits=18)
+    grep_src(BLOD_DIR / "mod" / "src" / "render" / "HorizonRenderer.cpp", ["mShadowPendingUploads", "HorizonShadow", "HorizonStats", "RecordLodPasses"], ctx=5, max_hits=16)
+    grep_src(VPT_DIR / "mod" / "shaders" / "translucent_composite.hlsl", ["ShadeReflHitT", "isFoliage", "TraceShadowVisibility"], ctx=5, max_hits=12)
+    grep_src(VPT_DIR / "mod" / "shaders" / "composite_shared.hlsli", ["LookupCacheAtWorldHit", "isFoliage", "ApplyOutdoorFog"], ctx=5, max_hits=12)
+    grep_src(VPT_DIR / "mod" / "src" / "dxr" / "AccelerationStructureManager.cpp", ["vertPoolBytes", "VertexUsedBytes", "Evict"], ctx=4, max_hits=12)
+
+    OUT_PATH.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    print(f"WROTE {OUT_PATH} ({OUT_PATH.stat().st_size / 1024.0:.1f} KB, {len(lines)} lines)")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
