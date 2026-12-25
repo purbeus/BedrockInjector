@@ -271,15 +271,17 @@ std::string ExtractManifestHeaderUuid(const std::filesystem::path& manifestPath)
     return ToLowerAscii(std::string_view(txt).substr(q0 + 1u, q1 - q0 - 1u));
 }
 
-void IndexPackDirectoryByUuid(const std::filesystem::path& rootDir, std::unordered_map<std::string, std::filesystem::path>& uuidToDir) {
+void IndexPackDirectoryByUuid(const std::filesystem::path& rootDir, std::unordered_map<std::string, std::filesystem::path>& uuidToDir, int maxDepth = 2) {
     std::error_code ec;
-    if (!std::filesystem::is_directory(rootDir, ec)) return;
+    if (!std::filesystem::is_directory(rootDir, ec) || maxDepth <= 0) return;
     for (const auto& ent : std::filesystem::directory_iterator(rootDir, ec)) {
         if (!ent.is_directory(ec)) continue;
         const auto mf = ent.path() / L"manifest.json";
         if (std::filesystem::is_regular_file(mf, ec)) {
             const std::string uuid = ExtractManifestHeaderUuid(mf);
             if (!uuid.empty()) uuidToDir[uuid] = ent.path();
+        } else if (maxDepth > 1) {
+            IndexPackDirectoryByUuid(ent.path(), uuidToDir, maxDepth - 1);
         }
     }
 }
@@ -536,21 +538,29 @@ void BlockVisualRegistry::RebuildSync(const std::filesystem::path& worldDir) noe
         std::sort(packDirs.begin(), packDirs.end(), [&](const auto& a, const auto& b) { return parseVer(a) < parseVer(b); });
     }
 
-    // 2. Discover user global + world resource packs by manifest UUID
+    // 2. Discover user global + world resource packs by manifest UUID (including development packs & packcache!)
     std::unordered_map<std::string, std::filesystem::path> uuidToDir;
     const auto usersRoot = FindComMojangUsersDir();
     std::vector<std::string> activeGlobalUuids;
     if (!usersRoot.empty()) {
         const auto sharedRoot = usersRoot / L"Shared" / L"games" / L"com.mojang";
-        IndexPackDirectoryByUuid(sharedRoot / L"resource_packs", uuidToDir);
-        IndexPackDirectoryByUuid(sharedRoot / L"development_resource_packs", uuidToDir);
+        IndexPackDirectoryByUuid(sharedRoot / L"packcache", uuidToDir, 3);
+        IndexPackDirectoryByUuid(sharedRoot / L"resource_packs", uuidToDir, 2);
+        IndexPackDirectoryByUuid(sharedRoot / L"development_resource_packs", uuidToDir, 2);
         for (const auto& uEnt : std::filesystem::directory_iterator(usersRoot, ec)) {
             if (!uEnt.is_directory(ec)) continue;
             const auto cm = uEnt.path() / L"games" / L"com.mojang";
-            IndexPackDirectoryByUuid(cm / L"resource_packs", uuidToDir);
+            IndexPackDirectoryByUuid(cm / L"packcache", uuidToDir, 3);
+            IndexPackDirectoryByUuid(cm / L"resource_packs", uuidToDir, 2);
+            IndexPackDirectoryByUuid(cm / L"development_resource_packs", uuidToDir, 2);
             const auto gp = cm / L"minecraftpe" / L"global_resource_packs.json";
-            if (activeGlobalUuids.empty() && std::filesystem::is_regular_file(gp, ec)) {
-                activeGlobalUuids = ParsePackOrderUuids(gp);
+            if (std::filesystem::is_regular_file(gp, ec)) {
+                auto uList = ParsePackOrderUuids(gp);
+                for (auto& u : uList) {
+                    if (std::find(activeGlobalUuids.begin(), activeGlobalUuids.end(), u) == activeGlobalUuids.end()) {
+                        activeGlobalUuids.push_back(std::move(u));
+                    }
+                }
             }
         }
     }
@@ -562,7 +572,7 @@ void BlockVisualRegistry::RebuildSync(const std::filesystem::path& worldDir) noe
         }
     }
     if (!worldDir.empty() && std::filesystem::is_directory(worldDir, ec)) {
-        IndexPackDirectoryByUuid(worldDir / L"resource_packs", uuidToDir);
+        IndexPackDirectoryByUuid(worldDir / L"resource_packs", uuidToDir, 2);
         const auto worldPackUuids = ParsePackOrderUuids(worldDir / L"world_resource_packs.json");
         for (const auto& uuid : worldPackUuids) {
             if (auto it = uuidToDir.find(uuid); it != uuidToDir.end()) {
@@ -743,16 +753,26 @@ void BlockVisualRegistry::RebuildSync(const std::filesystem::path& worldDir) noe
         return false;
     };
 
-    auto inferTintAndFlags = [](std::string_view name, uint8_t& outTint, uint8_t& outFlags, uint8_t& outLight) noexcept {
+    auto isPreColoredTexture = [](uint32_t rgb24) noexcept -> bool {
+        const int r = static_cast<int>((rgb24 >> 16u) & 0xFFu);
+        const int g = static_cast<int>((rgb24 >> 8u)  & 0xFFu);
+        const int b = static_cast<int>( rgb24         & 0xFFu);
+        const int hi = std::max(r, std::max(g, b));
+        const int lo = std::min(r, std::min(g, b));
+        return (hi - lo) > 28; // Saturated pack texture (e.g. Autumn Forest crimson/amber/gold leaves) -> preserve exact RGB!
+    };
+
+    auto inferTintAndFlags = [&](std::string_view name, uint32_t topRgb24, uint8_t& outTint, uint8_t& outFlags, uint8_t& outLight) noexcept {
         outTint  = 0u;
         outFlags = BEDROCK_SPAN_FLAG_SOLID;
         outLight = 0u;
         if (name == "grass" || name == "grass_block") {
-            outTint = 1u; outFlags = static_cast<uint8_t>(BEDROCK_SPAN_FLAG_SOLID | BEDROCK_SPAN_FLAG_GRASS_SIDE);
+            outTint = isPreColoredTexture(topRgb24) ? 0u : 1u;
+            outFlags = static_cast<uint8_t>(BEDROCK_SPAN_FLAG_SOLID | BEDROCK_SPAN_FLAG_GRASS_SIDE);
         } else if (name.find("leaves") != std::string_view::npos) {
             outFlags = static_cast<uint8_t>(BEDROCK_SPAN_FLAG_SOLID | BEDROCK_SPAN_FLAG_FOLIAGE);
             if (name.find("cherry") != std::string_view::npos || name.find("pale_oak") != std::string_view::npos ||
-                name.find("azalea") != std::string_view::npos) {
+                name.find("azalea") != std::string_view::npos || isPreColoredTexture(topRgb24)) {
                 outTint = 0u;
             } else if (name.find("spruce") != std::string_view::npos) {
                 outTint = 4u;
@@ -782,7 +802,7 @@ void BlockVisualRegistry::RebuildSync(const std::filesystem::path& worldDir) noe
         vis.topRgb24  = rgb;
         vis.sideRgb24 = rgb;
         if (auto m = snap->cutoutMaskByStem.find(stem); m != snap->cutoutMaskByStem.end()) vis.cutoutMaskId = m->second;
-        inferTintAndFlags(stem, vis.tintMode, vis.flags, vis.blockLight4);
+        inferTintAndFlags(stem, vis.topRgb24, vis.tintMode, vis.flags, vis.blockLight4);
         vis.valid = 1u;
         snap->blockByShortName[stem] = vis;
     }
@@ -796,7 +816,7 @@ void BlockVisualRegistry::RebuildSync(const std::filesystem::path& worldDir) noe
         vis.topRgb24     = okTop ? topRgb : sideRgb;
         vis.sideRgb24    = okSide ? sideRgb : topRgb;
         vis.cutoutMaskId = topMask ? topMask : sideMask;
-        inferTintAndFlags(blkName, vis.tintMode, vis.flags, vis.blockLight4);
+        inferTintAndFlags(blkName, vis.topRgb24, vis.tintMode, vis.flags, vis.blockLight4);
         vis.valid = 1u;
         snap->blockByShortName[blkName] = vis;
     }
