@@ -28,7 +28,7 @@ target("BedrockLauncher")
     add_ldflags("/SUBSYSTEM:WINDOWS", {force = true})
     add_syslinks("user32", "gdi32", "comctl32", "shell32", "ole32", "advapi32", "shlwapi")
 
--- Priority-5 in-process shared host runtime (BedrockHostApiV1 + verified Bedrock WorldGenerator/LevelData)
+-- Priority-5 in-process shared host runtime (BedrockHostApiV1/V2 + verified all-dim WorldGenerator/LevelData + BlockVisualRegistry)
 target("BedrockInjectorDll")
     set_kind("shared")
     set_basename("BedrockInjector")
@@ -36,6 +36,7 @@ target("BedrockInjectorDll")
     set_symbols("debug")
     add_files(
         "src/host/HostRuntime.cpp",
+        "src/host/BlockVisualRegistry.cpp",
         "third_party/minhook/src/buffer.c",
         "third_party/minhook/src/hook.c",
         "third_party/minhook/src/trampoline.c",
@@ -46,4 +47,4 @@ target("BedrockInjectorDll")
     add_cflags("/utf-8", "-Wno-unused-parameter", {force = true})
     add_shflags("/PDB:build/windows/x64/release/BedrockInjector.dll.pdb", {force = true})
     add_defines("UNICODE", "_UNICODE", "NOMINMAX", "WIN32_LEAN_AND_MEAN")
-    add_syslinks("user32", "advapi32")
+    add_syslinks("user32", "advapi32", "ole32", "windowscodecs")

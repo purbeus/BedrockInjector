@@ -7,6 +7,7 @@
 //   - Zero MinHook collisions against VibrantPT.dll (priority 10) and BedrockLOD.dll (priority 20)
 
 #include "host/BedrockHostApiV1.h"
+#include "host/BlockVisualRegistry.h"
 
 #include <MinHook.h>
 #include <Windows.h>
@@ -40,11 +41,21 @@ struct HostOffsets {
     uintptr_t rvaOwGenCtor = 0u;
     uintptr_t rvaOwGenDtor = 0u;
     uintptr_t rvaOwGenPrelimSurf = 0u;
+    uintptr_t rvaOw2dGenCtor = 0u;
+    uintptr_t rvaOw2dGenDtor = 0u;
+    uintptr_t rvaNetherGenCtor = 0u;
+    uintptr_t rvaNetherGenDtor = 0u;
+    uintptr_t rvaEndGenCtor = 0u;
+    uintptr_t rvaEndGenDtor = 0u;
+    uintptr_t rvaEndGenGetHeights = 0u;
+    uintptr_t rvaFlatGenCtor = 0u;
+    uintptr_t rvaFlatGenDtor = 0u;
     uintptr_t rvaSampleTargetPoint = 0u;
     uintptr_t rvaRTreeSearch = 0u;
     uintptr_t rvaLevelDataGetValue = 0u;
     uintptr_t rvaGenKey = 0u;
     uintptr_t rvaSpawnKey = 0u;
+    uintptr_t rvaAirBlockTypeGlobal = 0u;
 
     uint32_t dimLevel = 192u;
     uint32_t dimWorldGenerator = 480u;
@@ -56,9 +67,16 @@ struct HostOffsets {
     uint32_t levelDataFlatOptions = 976u;
     uint32_t levelDataFastGenVal = 1584u;
     uint32_t levelDataFastGenFlag = 1588u;
+    uint32_t wgPrepareHeightsVidx = 46u;
+    uint32_t wgGetBiomeSourceVidx = 49u;
     uint32_t owGenPrelimSubobjOffset = 112u;
     uint32_t owGenPrelimSurfVidx = 1u;
     uint32_t owGenGetBiomeSourceVidx = 49u;
+    uint32_t netherGenBiomeSrcOffset = 592u;
+    uint32_t endGenBiomeSrcOffset = 568u;
+    uint32_t flatGenPrototypeBlocksOffset = 384u;
+    uint32_t flatGenPrototypeHeightOffset = 404u;
+    uint32_t flatGenBiomeSrcOffset = 440u;
     uint32_t biomeSourceGetBiomeVidx = 12u;
     uint32_t biomeSrcClimatePtr = 8u;
     uint32_t biomeSrcRTreeRoot = 40u;
@@ -67,6 +85,9 @@ struct HostOffsets {
     uint32_t rtreeNodeBiomePtr = 136u;
     uint32_t biomeIdOffset = 360u;
     uint32_t biomeNameOffset = 408u;
+    uint32_t blockTypeOffset = 104u;
+    uint32_t blockTypeNameInfoOffset = 152u;
+    uint32_t blockNameStrOffset = 88u;
 };
 
 HMODULE               g_SelfModule = nullptr;
@@ -93,7 +114,13 @@ thread_local int g_HostSehProbeDepth = 0;
 SRWLOCK               g_GenLock = SRWLOCK_INIT;
 void*                 g_OwGenPtr = nullptr;
 const void*           g_OwBiomeSrcPtr = nullptr;
+bool                  g_OwIsMultinoise = true;
+void*                 g_NetherGenPtr = nullptr;
+const void*           g_NetherBiomeSrcPtr = nullptr;
+void*                 g_EndGenPtr = nullptr;
+void*                 g_FlatGenPtr = nullptr;
 std::atomic<uint64_t> g_LoggedSampleEpoch{ 0ull };
+std::atomic<uint64_t> g_LoggedSampleV2Epoch[3]{ 0ull, 0ull, 0ull };
 
 std::atomic<int32_t>  g_ActiveDimId{ -1 };
 std::atomic<bool>     g_WorldActive{ false };
@@ -105,10 +132,18 @@ std::mutex             g_MetaCacheMutex;
 BedrockHostWorldMetaV1 g_CachedMeta{};
 bool                   g_HasCachedMeta = false;
 
-using FnOwGenCtor = void* (__fastcall*)(void* self, void* dim, uint64_t seed, void* biomeReg);
-using FnOwGenDtor = void* (__fastcall*)(void* self, uint32_t flags);
-FnOwGenCtor g_OrigOwGenCtor = nullptr;
-FnOwGenDtor g_OrigOwGenDtor = nullptr;
+using FnGenCtor = void* (__fastcall*)(void* self, void* dim, uint64_t seed, void* arg4);
+using FnGenDtor = void* (__fastcall*)(void* self, uint32_t flags);
+FnGenCtor g_OrigOwGenCtor = nullptr;
+FnGenDtor g_OrigOwGenDtor = nullptr;
+FnGenCtor g_OrigOw2dGenCtor = nullptr;
+FnGenDtor g_OrigOw2dGenDtor = nullptr;
+FnGenCtor g_OrigNetherGenCtor = nullptr;
+FnGenDtor g_OrigNetherGenDtor = nullptr;
+FnGenCtor g_OrigEndGenCtor = nullptr;
+FnGenDtor g_OrigEndGenDtor = nullptr;
+FnGenCtor g_OrigFlatGenCtor = nullptr;
+FnGenDtor g_OrigFlatGenDtor = nullptr;
 
 using FnRtlDllShutdownInProgress = BOOLEAN(NTAPI*)(void);
 
@@ -396,11 +431,21 @@ bool LoadHostOffsets() {
     ParseHexField(blk, "OverworldGeneratorMultinoise::ctor", g_Off.rvaOwGenCtor);
     ParseHexField(blk, "OverworldGeneratorMultinoise::dtor", g_Off.rvaOwGenDtor);
     ParseHexField(blk, "OverworldGeneratorMultinoise::getPreliminarySurfaceLevel", g_Off.rvaOwGenPrelimSurf);
+    ParseHexField(blk, "OverworldGenerator2d::ctor", g_Off.rvaOw2dGenCtor);
+    ParseHexField(blk, "OverworldGenerator2d::dtor", g_Off.rvaOw2dGenDtor);
+    ParseHexField(blk, "NetherGenerator::ctor", g_Off.rvaNetherGenCtor);
+    ParseHexField(blk, "NetherGenerator::dtor", g_Off.rvaNetherGenDtor);
+    ParseHexField(blk, "TheEndGenerator::ctor", g_Off.rvaEndGenCtor);
+    ParseHexField(blk, "TheEndGenerator::dtor", g_Off.rvaEndGenDtor);
+    ParseHexField(blk, "TheEndGenerator::getHeights", g_Off.rvaEndGenGetHeights);
+    ParseHexField(blk, "FlatWorldGenerator::ctor", g_Off.rvaFlatGenCtor);
+    ParseHexField(blk, "FlatWorldGenerator::dtor", g_Off.rvaFlatGenDtor);
     ParseHexField(blk, "ClimateParameters::sampleTargetPoint", g_Off.rvaSampleTargetPoint);
     ParseHexField(blk, "BiomeRTree::search", g_Off.rvaRTreeSearch);
     ParseHexField(blk, "LevelData::_getValue", g_Off.rvaLevelDataGetValue);
     ParseHexField(blk, "LevelData::sGeneratorKey", g_Off.rvaGenKey);
     ParseHexField(blk, "LevelData::sSpawnPosKey", g_Off.rvaSpawnKey);
+    ParseHexField(blk, "BedrockBlockTypes::mAir", g_Off.rvaAirBlockTypeGlobal);
 
     ParseU32Field(blk, "dimLevel", g_Off.dimLevel);
     ParseU32Field(blk, "dimWorldGenerator", g_Off.dimWorldGenerator);
@@ -412,9 +457,16 @@ bool LoadHostOffsets() {
     ParseU32Field(blk, "levelDataFlatOptions", g_Off.levelDataFlatOptions);
     ParseU32Field(blk, "levelDataFastGenVal", g_Off.levelDataFastGenVal);
     ParseU32Field(blk, "levelDataFastGenFlag", g_Off.levelDataFastGenFlag);
+    ParseU32Field(blk, "wgPrepareHeightsVidx", g_Off.wgPrepareHeightsVidx);
+    ParseU32Field(blk, "wgGetBiomeSourceVidx", g_Off.wgGetBiomeSourceVidx);
     ParseU32Field(blk, "owGenPrelimSubobjOffset", g_Off.owGenPrelimSubobjOffset);
     ParseU32Field(blk, "owGenPrelimSurfVidx", g_Off.owGenPrelimSurfVidx);
     ParseU32Field(blk, "owGenGetBiomeSourceVidx", g_Off.owGenGetBiomeSourceVidx);
+    ParseU32Field(blk, "netherGenBiomeSrcOffset", g_Off.netherGenBiomeSrcOffset);
+    ParseU32Field(blk, "endGenBiomeSrcOffset", g_Off.endGenBiomeSrcOffset);
+    ParseU32Field(blk, "flatGenPrototypeBlocksOffset", g_Off.flatGenPrototypeBlocksOffset);
+    ParseU32Field(blk, "flatGenPrototypeHeightOffset", g_Off.flatGenPrototypeHeightOffset);
+    ParseU32Field(blk, "flatGenBiomeSrcOffset", g_Off.flatGenBiomeSrcOffset);
     ParseU32Field(blk, "biomeSourceGetBiomeVidx", g_Off.biomeSourceGetBiomeVidx);
     ParseU32Field(blk, "biomeSrcClimatePtr", g_Off.biomeSrcClimatePtr);
     ParseU32Field(blk, "biomeSrcRTreeRoot", g_Off.biomeSrcRTreeRoot);
@@ -423,6 +475,9 @@ bool LoadHostOffsets() {
     ParseU32Field(blk, "rtreeNodeBiomePtr", g_Off.rtreeNodeBiomePtr);
     ParseU32Field(blk, "biomeIdOffset", g_Off.biomeIdOffset);
     ParseU32Field(blk, "biomeNameOffset", g_Off.biomeNameOffset);
+    ParseU32Field(blk, "blockTypeOffset", g_Off.blockTypeOffset);
+    ParseU32Field(blk, "blockTypeNameInfoOffset", g_Off.blockTypeNameInfoOffset);
+    ParseU32Field(blk, "blockNameStrOffset", g_Off.blockNameStrOffset);
 
     // S-02: Validate all loaded code RVAs strictly lie within host executable (.text) bounds
     auto inText = [&](uintptr_t rva) noexcept -> bool {
@@ -431,11 +486,21 @@ bool LoadHostOffsets() {
     auto inImage = [&](uintptr_t rva) noexcept -> bool {
         return rva != 0u && rva < imageSize;
     };
+    if (g_Off.rvaOw2dGenCtor != 0u && !inText(g_Off.rvaOw2dGenCtor)) g_Off.rvaOw2dGenCtor = 0u;
+    if (g_Off.rvaOw2dGenDtor != 0u && !inText(g_Off.rvaOw2dGenDtor)) g_Off.rvaOw2dGenDtor = 0u;
+    if (g_Off.rvaNetherGenCtor != 0u && !inText(g_Off.rvaNetherGenCtor)) g_Off.rvaNetherGenCtor = 0u;
+    if (g_Off.rvaNetherGenDtor != 0u && !inText(g_Off.rvaNetherGenDtor)) g_Off.rvaNetherGenDtor = 0u;
+    if (g_Off.rvaEndGenCtor != 0u && !inText(g_Off.rvaEndGenCtor)) g_Off.rvaEndGenCtor = 0u;
+    if (g_Off.rvaEndGenDtor != 0u && !inText(g_Off.rvaEndGenDtor)) g_Off.rvaEndGenDtor = 0u;
+    if (g_Off.rvaEndGenGetHeights != 0u && !inText(g_Off.rvaEndGenGetHeights)) g_Off.rvaEndGenGetHeights = 0u;
+    if (g_Off.rvaFlatGenCtor != 0u && !inText(g_Off.rvaFlatGenCtor)) g_Off.rvaFlatGenCtor = 0u;
+    if (g_Off.rvaFlatGenDtor != 0u && !inText(g_Off.rvaFlatGenDtor)) g_Off.rvaFlatGenDtor = 0u;
     if (g_Off.rvaSampleTargetPoint != 0u && !inText(g_Off.rvaSampleTargetPoint)) g_Off.rvaSampleTargetPoint = 0u;
     if (g_Off.rvaRTreeSearch != 0u && !inText(g_Off.rvaRTreeSearch)) g_Off.rvaRTreeSearch = 0u;
     if (g_Off.rvaLevelDataGetValue != 0u && !inText(g_Off.rvaLevelDataGetValue)) g_Off.rvaLevelDataGetValue = 0u;
     if (g_Off.rvaGenKey != 0u && !inImage(g_Off.rvaGenKey)) g_Off.rvaGenKey = 0u;
     if (g_Off.rvaSpawnKey != 0u && !inImage(g_Off.rvaSpawnKey)) g_Off.rvaSpawnKey = 0u;
+    if (g_Off.rvaAirBlockTypeGlobal != 0u && !inImage(g_Off.rvaAirBlockTypeGlobal)) g_Off.rvaAirBlockTypeGlobal = 0u;
 
     g_Off.verified = inText(g_Off.rvaOwGenCtor) && inText(g_Off.rvaOwGenDtor) && inText(g_Off.rvaOwGenPrelimSurf);
     HostLogFmt("INFO", "[HostOffsets] PE=%s verified=%d text=[0x%llX..0x%llX] (owGenCtor=0x%llX owGenDtor=0x%llX prelimSurf=0x%llX targetPt=0x%llX rtree=0x%llX) from %ls",
@@ -599,6 +664,15 @@ void* TryReadPtrAtSafe(const void* base, uint32_t offset) noexcept {
     }
 }
 
+uint32_t ComputeSamplerMaskLocked() noexcept {
+    uint32_t mask = 0u;
+    if (g_OwGenPtr != nullptr)     mask |= (BEDROCK_HOST_SAMPLER_OVERWORLD | BEDROCK_HOST_SAMPLER_3D_EXACT);
+    if (g_FlatGenPtr != nullptr)   mask |= BEDROCK_HOST_SAMPLER_FLAT;
+    if (g_NetherGenPtr != nullptr) mask |= (BEDROCK_HOST_SAMPLER_NETHER | BEDROCK_HOST_SAMPLER_3D_EXACT);
+    if (g_EndGenPtr != nullptr)    mask |= (BEDROCK_HOST_SAMPLER_END | BEDROCK_HOST_SAMPLER_3D_EXACT);
+    return mask;
+}
+
 void* __fastcall DetourOwGenCtor(void* self, void* dim, uint64_t seed, void* biomeReg) {
     void* ret = g_OrigOwGenCtor(self, dim, seed, biomeReg);
     if (ret != nullptr && !IsProcessTerminating()) {
@@ -615,17 +689,21 @@ void* __fastcall DetourOwGenCtor(void* self, void* dim, uint64_t seed, void* bio
             meta.generatorType       = 1;
             meta.dimensionId         = 0;
             meta.isLocalServer       = 1u;
-            meta.hasGeneratorSampler = BEDROCK_HOST_SAMPLER_OVERWORLD;
+            meta.hasGeneratorSampler = BEDROCK_HOST_SAMPLER_OVERWORLD | BEDROCK_HOST_SAMPLER_3D_EXACT;
         } else if (meta.randomSeed == 0ll) {
             meta.randomSeed = static_cast<int64_t>(seed);
         }
 
         ::AcquireSRWLockExclusive(&g_GenLock);
-        g_OwGenPtr          = ret;
-        g_OwBiomeSrcPtr     = bs;
+        g_OwGenPtr       = ret;
+        g_OwBiomeSrcPtr  = bs;
+        g_OwIsMultinoise = true;
         g_LoggedSampleEpoch.store(0ull, std::memory_order_release);
+        g_LoggedSampleV2Epoch[0].store(0ull, std::memory_order_release);
+        const uint32_t mask = ComputeSamplerMaskLocked();
         ::ReleaseSRWLockExclusive(&g_GenLock);
 
+        meta.hasGeneratorSampler |= mask;
         {
             std::lock_guard<std::mutex> lk(g_MetaCacheMutex);
             g_CachedMeta    = meta;
@@ -641,25 +719,190 @@ void* __fastcall DetourOwGenCtor(void* self, void* dim, uint64_t seed, void* bio
 
 void* __fastcall DetourOwGenDtor(void* self, uint32_t flags) {
     bool cleared = false;
+    uint32_t mask = 0u;
     ::AcquireSRWLockExclusive(&g_GenLock);
     if (g_OwGenPtr == self) {
-        g_OwGenPtr          = nullptr;
-        g_OwBiomeSrcPtr     = nullptr;
+        g_OwGenPtr      = nullptr;
+        g_OwBiomeSrcPtr = nullptr;
         g_LoggedSampleEpoch.store(0ull, std::memory_order_release);
+        g_LoggedSampleV2Epoch[0].store(0ull, std::memory_order_release);
         cleared = true;
     }
+    mask = ComputeSamplerMaskLocked();
     ::ReleaseSRWLockExclusive(&g_GenLock);
     if (cleared) {
         {
             std::lock_guard<std::mutex> lk(g_MetaCacheMutex);
-            g_CachedMeta.hasGeneratorSampler &= ~BEDROCK_HOST_SAMPLER_OVERWORLD;
-            g_CachedMeta.isLocalServer = 0u;
+            g_CachedMeta.hasGeneratorSampler = mask;
+            g_CachedMeta.isLocalServer = (mask != 0u) ? 1u : 0u;
         }
         g_WorldEpoch.fetch_add(1ull, std::memory_order_acq_rel);
         HostLogFmt("INFO", "[HostWorldGen] Released OverworldGeneratorMultinoise=%p (epoch=%llu)",
                    self, static_cast<unsigned long long>(g_WorldEpoch.load(std::memory_order_relaxed)));
     }
     return g_OrigOwGenDtor(self, flags);
+}
+
+void* __fastcall DetourOw2dGenCtor(void* self, void* dim, uint64_t seed, void* biomeReg) {
+    void* ret = g_OrigOw2dGenCtor(self, dim, seed, biomeReg);
+    if (ret != nullptr && !IsProcessTerminating()) {
+        const void* bs = TryQueryBiomeSourceSafe(ret);
+        ::AcquireSRWLockExclusive(&g_GenLock);
+        g_OwGenPtr       = ret;
+        g_OwBiomeSrcPtr  = bs;
+        g_OwIsMultinoise = false;
+        g_LoggedSampleV2Epoch[0].store(0ull, std::memory_order_release);
+        const uint32_t mask = ComputeSamplerMaskLocked();
+        ::ReleaseSRWLockExclusive(&g_GenLock);
+        {
+            std::lock_guard<std::mutex> lk(g_MetaCacheMutex);
+            g_CachedMeta.hasGeneratorSampler |= mask;
+            g_CachedMeta.isLocalServer = 1u;
+        }
+        g_WorldEpoch.fetch_add(1ull, std::memory_order_acq_rel);
+        HostLogFmt("INFO", "[HostWorldGen] Captured OverworldGenerator2d=%p biomeSrc=%p samplerMask=0x%X", ret, bs, mask);
+    }
+    return ret;
+}
+
+void* __fastcall DetourOw2dGenDtor(void* self, uint32_t flags) {
+    bool cleared = false;
+    uint32_t mask = 0u;
+    ::AcquireSRWLockExclusive(&g_GenLock);
+    if (g_OwGenPtr == self) {
+        g_OwGenPtr      = nullptr;
+        g_OwBiomeSrcPtr = nullptr;
+        cleared = true;
+    }
+    mask = ComputeSamplerMaskLocked();
+    ::ReleaseSRWLockExclusive(&g_GenLock);
+    if (cleared) {
+        std::lock_guard<std::mutex> lk(g_MetaCacheMutex);
+        g_CachedMeta.hasGeneratorSampler = mask;
+    }
+    return g_OrigOw2dGenDtor(self, flags);
+}
+
+void* __fastcall DetourNetherGenCtor(void* self, void* dim, uint64_t seed, void* biomeReg) {
+    void* ret = g_OrigNetherGenCtor(self, dim, seed, biomeReg);
+    if (ret != nullptr && !IsProcessTerminating()) {
+        const void* bs = TryReadPtrAtSafe(ret, g_Off.netherGenBiomeSrcOffset);
+        if (bs == nullptr) bs = TryQueryBiomeSourceSafe(ret);
+        ::AcquireSRWLockExclusive(&g_GenLock);
+        g_NetherGenPtr      = ret;
+        g_NetherBiomeSrcPtr = bs;
+        g_LoggedSampleV2Epoch[1].store(0ull, std::memory_order_release);
+        const uint32_t mask = ComputeSamplerMaskLocked();
+        ::ReleaseSRWLockExclusive(&g_GenLock);
+        {
+            std::lock_guard<std::mutex> lk(g_MetaCacheMutex);
+            g_CachedMeta.hasGeneratorSampler |= mask;
+            g_CachedMeta.isLocalServer = 1u;
+        }
+        HostLogFmt("INFO", "[HostWorldGen] Captured NetherGenerator=%p dim=%p biomeSrc=%p samplerMask=0x%X", ret, dim, bs, mask);
+    }
+    return ret;
+}
+
+void* __fastcall DetourNetherGenDtor(void* self, uint32_t flags) {
+    bool cleared = false;
+    uint32_t mask = 0u;
+    ::AcquireSRWLockExclusive(&g_GenLock);
+    if (g_NetherGenPtr == self) {
+        g_NetherGenPtr      = nullptr;
+        g_NetherBiomeSrcPtr = nullptr;
+        g_LoggedSampleV2Epoch[1].store(0ull, std::memory_order_release);
+        cleared = true;
+    }
+    mask = ComputeSamplerMaskLocked();
+    ::ReleaseSRWLockExclusive(&g_GenLock);
+    if (cleared) {
+        std::lock_guard<std::mutex> lk(g_MetaCacheMutex);
+        g_CachedMeta.hasGeneratorSampler = mask;
+        HostLogFmt("INFO", "[HostWorldGen] Released NetherGenerator=%p", self);
+    }
+    return g_OrigNetherGenDtor(self, flags);
+}
+
+void* __fastcall DetourEndGenCtor(void* self, void* dim, uint64_t seed, void* biomeReg) {
+    void* ret = g_OrigEndGenCtor(self, dim, seed, biomeReg);
+    if (ret != nullptr && !IsProcessTerminating()) {
+        const void* bs = TryReadPtrAtSafe(ret, g_Off.endGenBiomeSrcOffset);
+        ::AcquireSRWLockExclusive(&g_GenLock);
+        g_EndGenPtr = ret;
+        g_LoggedSampleV2Epoch[2].store(0ull, std::memory_order_release);
+        const uint32_t mask = ComputeSamplerMaskLocked();
+        ::ReleaseSRWLockExclusive(&g_GenLock);
+        {
+            std::lock_guard<std::mutex> lk(g_MetaCacheMutex);
+            g_CachedMeta.hasGeneratorSampler |= mask;
+            g_CachedMeta.isLocalServer = 1u;
+        }
+        HostLogFmt("INFO", "[HostWorldGen] Captured TheEndGenerator=%p dim=%p biomeSrc=%p samplerMask=0x%X", ret, dim, bs, mask);
+    }
+    return ret;
+}
+
+void* __fastcall DetourEndGenDtor(void* self, uint32_t flags) {
+    bool cleared = false;
+    uint32_t mask = 0u;
+    ::AcquireSRWLockExclusive(&g_GenLock);
+    if (g_EndGenPtr == self) {
+        g_EndGenPtr = nullptr;
+        g_LoggedSampleV2Epoch[2].store(0ull, std::memory_order_release);
+        cleared = true;
+    }
+    mask = ComputeSamplerMaskLocked();
+    ::ReleaseSRWLockExclusive(&g_GenLock);
+    if (cleared) {
+        std::lock_guard<std::mutex> lk(g_MetaCacheMutex);
+        g_CachedMeta.hasGeneratorSampler = mask;
+        HostLogFmt("INFO", "[HostWorldGen] Released TheEndGenerator=%p", self);
+    }
+    return g_OrigEndGenDtor(self, flags);
+}
+
+void* __fastcall DetourFlatGenCtor(void* self, void* dim, uint64_t seed, void* flatJson) {
+    void* ret = g_OrigFlatGenCtor(self, dim, seed, flatJson);
+    if (ret != nullptr && !IsProcessTerminating()) {
+        const void* bs = TryReadPtrAtSafe(ret, g_Off.flatGenBiomeSrcOffset);
+        void* lvl = TryReadPtrAtSafe(dim, g_Off.dimLevel);
+        BedrockHostWorldMetaV1 meta{};
+        const bool gotMeta = (lvl != nullptr) && TryExtractLevelMetadataSync(lvl, 0, true, meta);
+        ::AcquireSRWLockExclusive(&g_GenLock);
+        g_FlatGenPtr = ret;
+        const uint32_t mask = ComputeSamplerMaskLocked();
+        ::ReleaseSRWLockExclusive(&g_GenLock);
+        {
+            std::lock_guard<std::mutex> lk(g_MetaCacheMutex);
+            if (gotMeta) g_CachedMeta = meta;
+            g_CachedMeta.generatorType       = 2;
+            g_CachedMeta.hasGeneratorSampler |= mask;
+            g_CachedMeta.isLocalServer       = 1u;
+            g_HasCachedMeta                  = true;
+        }
+        g_WorldEpoch.fetch_add(1ull, std::memory_order_acq_rel);
+        HostLogFmt("INFO", "[HostWorldGen] Captured FlatWorldGenerator=%p biomeSrc=%p samplerMask=0x%X", ret, bs, mask);
+    }
+    return ret;
+}
+
+void* __fastcall DetourFlatGenDtor(void* self, uint32_t flags) {
+    bool cleared = false;
+    uint32_t mask = 0u;
+    ::AcquireSRWLockExclusive(&g_GenLock);
+    if (g_FlatGenPtr == self) {
+        g_FlatGenPtr = nullptr;
+        cleared = true;
+    }
+    mask = ComputeSamplerMaskLocked();
+    ::ReleaseSRWLockExclusive(&g_GenLock);
+    if (cleared) {
+        std::lock_guard<std::mutex> lk(g_MetaCacheMutex);
+        g_CachedMeta.hasGeneratorSampler = mask;
+        HostLogFmt("INFO", "[HostWorldGen] Released FlatWorldGenerator=%p", self);
+    }
+    return g_OrigFlatGenDtor(self, flags);
 }
 
 inline bool IsOceanOrRiverBiome(std::string_view biomeName) noexcept {
@@ -1316,6 +1559,1031 @@ void Api_EndSehProbe(void) {
     if (g_HostSehProbeDepth > 0) --g_HostSehProbeDepth;
 }
 
+// ============================================================================
+// Multi-Dimension Lock-Free 3D Density Engine (BedrockHostApiV2)
+// ============================================================================
+
+struct BlockVolumeRaw {
+    const void** blocks; // +0x00: flat array of (W * H * D) const Block*
+    size_t       count;  // +0x08
+    uint32_t     width;  // +0x10: 16
+    uint32_t     height; // +0x14: 384 (OW) / 128 (Nether, End)
+    uint32_t     depth;  // +0x18: 16
+};
+
+struct ChunkPosRaw {
+    int32_t x;
+    int32_t z;
+};
+
+enum class RawBlockKind : uint8_t {
+    Air   = 0u,
+    Solid = 1u,
+    Water = 2u,
+    Lava  = 3u,
+};
+
+inline int32_t FloorDiv16(int32_t v) noexcept {
+    return (v >= 0) ? (v >> 4) : -(((-v) + 15) >> 4);
+}
+
+const void* GetMojangAirBlockPtrSafe() noexcept {
+    if (g_Off.rvaAirBlockTypeGlobal == 0u) return nullptr;
+    __try {
+        ++g_HostSehProbeDepth;
+        const auto* slot = reinterpret_cast<const void* const*>(g_Off.moduleBase + g_Off.rvaAirBlockTypeGlobal);
+        const void* airPtr = nullptr;
+        if (IsReadableUserMemory(slot, 8u)) {
+            const void* btHolder = *slot;
+            if (IsReadableUserMemory(btHolder, 8u)) {
+                const void* bt = *reinterpret_cast<const void* const*>(btHolder);
+                if (IsReadableUserMemory(bt, 0x248u)) {
+                    airPtr = *reinterpret_cast<const void* const*>(static_cast<const uint8_t*>(bt) + 0x240u);
+                }
+            }
+        }
+        --g_HostSehProbeDepth;
+        return airPtr;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        --g_HostSehProbeDepth;
+        return nullptr;
+    }
+}
+
+RawBlockKind ClassifyRawBlockPtrFast(const void* blkPtr, const void* airPtr) noexcept {
+    if (blkPtr == nullptr || blkPtr == airPtr) return RawBlockKind::Air;
+
+    struct CacheEntry { const void* ptr; RawBlockKind kind; };
+    thread_local CacheEntry tlsCache[16]{};
+    thread_local uint32_t   tlsCount = 0u;
+    for (uint32_t i = 0u; i < tlsCount; ++i) {
+        if (tlsCache[i].ptr == blkPtr) return tlsCache[i].kind;
+    }
+
+    RawBlockKind kind = RawBlockKind::Solid;
+    __try {
+        ++g_HostSehProbeDepth;
+        if (IsReadableUserMemory(blkPtr, g_Off.blockTypeOffset + 8u)) {
+            const void* bt = *reinterpret_cast<const void* const*>(
+                static_cast<const uint8_t*>(blkPtr) + g_Off.blockTypeOffset);
+            if (IsReadableUserMemory(bt, g_Off.blockTypeNameInfoOffset + g_Off.blockNameStrOffset + 32u)) {
+                char nameBuf[64]{};
+                const uint8_t* strPtr = static_cast<const uint8_t*>(bt) + g_Off.blockTypeNameInfoOffset + g_Off.blockNameStrOffset;
+                if (TryReadStdStringSafe(strPtr, nameBuf, sizeof(nameBuf))) {
+                    std::string_view sv(nameBuf);
+                    if (sv.size() > 10u && sv.substr(0u, 10u) == "minecraft:") sv.remove_prefix(10u);
+                    if (sv == "air" || sv == "cave_air" || sv == "void_air") {
+                        kind = RawBlockKind::Air;
+                    } else if (sv == "water" || sv == "flowing_water") {
+                        kind = RawBlockKind::Water;
+                    } else if (sv == "lava" || sv == "flowing_lava") {
+                        kind = RawBlockKind::Lava;
+                    }
+                }
+            }
+        }
+        --g_HostSehProbeDepth;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        --g_HostSehProbeDepth;
+    }
+
+    if (tlsCount < 16u) {
+        tlsCache[tlsCount++] = { blkPtr, kind };
+    }
+    return kind;
+}
+
+bool InvokePrepareHeightsChunkSafe(
+    const void*               genPtr,
+    int32_t                   cx,
+    int32_t                   cz,
+    uint32_t                  volHeight,
+    const void*               airPtr,
+    std::vector<const void*>& tlsBuf
+) noexcept {
+    if (genPtr == nullptr || volHeight == 0u || volHeight > 512u) return false;
+    const size_t total = static_cast<size_t>(16u) * static_cast<size_t>(volHeight) * static_cast<size_t>(16u);
+    if (tlsBuf.size() < total) tlsBuf.resize(total);
+    std::fill_n(tlsBuf.data(), total, airPtr);
+
+    BlockVolumeRaw box{ tlsBuf.data(), total, 16u, volHeight, 16u };
+    const ChunkPosRaw cp{ cx, cz };
+
+    __try {
+        ++g_HostSehProbeDepth;
+        void* const* vtbl = *reinterpret_cast<void* const* const*>(genPtr);
+        bool ok = false;
+        if (IsReadableUserMemory(vtbl, (g_Off.wgPrepareHeightsVidx + 1u) * 8u, 7u)) {
+            using FnPrepareHeights = void (__fastcall*)(const void*, BlockVolumeRaw*, const ChunkPosRaw*, void*, uint8_t);
+            auto fn = reinterpret_cast<FnPrepareHeights>(vtbl[g_Off.wgPrepareHeightsVidx]);
+            if (fn != nullptr) {
+                fn(genPtr, &box, &cp, nullptr, 0u);
+                ok = true;
+            }
+        }
+        --g_HostSehProbeDepth;
+        return ok;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        --g_HostSehProbeDepth;
+        return false;
+    }
+}
+
+bool InvokeEndGetHeightsSafe(const void* endGen, int32_t cx, int32_t cz, float outHeights[297]) noexcept {
+    if (endGen == nullptr || g_Off.rvaEndGenGetHeights == 0u) return false;
+    const ChunkPosRaw cp{ cx, cz };
+    __try {
+        ++g_HostSehProbeDepth;
+        using FnGetHeights = void (__fastcall*)(const void*, float*, const ChunkPosRaw*);
+        auto fn = reinterpret_cast<FnGetHeights>(g_Off.moduleBase + g_Off.rvaEndGenGetHeights);
+        fn(endGen, outHeights, &cp);
+        --g_HostSehProbeDepth;
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        --g_HostSehProbeDepth;
+        return false;
+    }
+}
+
+void QueryOverworldBiomeAtQuartSafe(
+    const void* biomeSrc,
+    int32_t     qx,
+    int32_t     qz,
+    int32_t     evalY,
+    uint16_t&   outBiomeId,
+    char*       outName,
+    size_t      outNameCap
+) noexcept {
+    outBiomeId = 1u;
+    if (outName && outNameCap > 0u) outName[0] = '\0';
+    if (biomeSrc == nullptr) return;
+
+    __try {
+        ++g_HostSehProbeDepth;
+        if (g_Off.rvaSampleTargetPoint != 0u && g_Off.rvaRTreeSearch != 0u &&
+            IsReadableUserMemory(biomeSrc, g_Off.biomeSrcRTreeValid + 1u)) {
+            const auto* bsBytes = static_cast<const uint8_t*>(biomeSrc);
+            const void* climatePtr = *reinterpret_cast<const void* const*>(bsBytes + g_Off.biomeSrcClimatePtr);
+            if (IsReadableUserMemory(climatePtr, 0x390u)) {
+                using FnSampleTargetPt = TargetPointRaw* (__fastcall*)(const void*, TargetPointRaw*, const BlockPosRaw*);
+                using FnRTreeSearch    = void (__fastcall*)(const void*, const int64_t*, RTreeSearchStateRaw*);
+                auto fnSample = reinterpret_cast<FnSampleTargetPt>(g_Off.moduleBase + g_Off.rvaSampleTargetPoint);
+                auto fnSearch = reinterpret_cast<FnRTreeSearch>(g_Off.moduleBase + g_Off.rvaRTreeSearch);
+
+                const BlockPosRaw pos{ qx * 4 + 2, evalY, qz * 4 + 2 };
+                TargetPointRaw pt{};
+                fnSample(climatePtr, &pt, &pos);
+
+                if (bsBytes[g_Off.biomeSrcRTreeValid] == 1u) {
+                    const void* rtreeRoot = bsBytes + g_Off.biomeSrcRTreeRoot;
+                    const void* bestNode  = nullptr;
+                    if (bsBytes[g_Off.biomeSrcRTreeIsLeaf] != 0u) {
+                        bestNode = rtreeRoot;
+                    } else {
+                        RTreeSearchStateRaw st{ nullptr, 0x7FFFFFFFFFFFFFFFLL };
+                        fnSearch(rtreeRoot, &pt.v[6], &st);
+                        bestNode = st.bestNode;
+                    }
+                    if (IsReadableUserMemory(bestNode, g_Off.rtreeNodeBiomePtr + 8u)) {
+                        const void* biome = *reinterpret_cast<const void* const*>(
+                            static_cast<const uint8_t*>(bestNode) + g_Off.rtreeNodeBiomePtr);
+                        if (IsReadableUserMemory(biome, g_Off.biomeNameOffset + 32u)) {
+                            const auto* bb = static_cast<const uint8_t*>(biome);
+                            outBiomeId = *reinterpret_cast<const uint16_t*>(bb + g_Off.biomeIdOffset);
+                            if (outName && outNameCap > 0u) {
+                                if (!TryReadStdStringSafe(bb + g_Off.biomeNameOffset, outName, outNameCap)) {
+                                    TryReadStdStringSafe(bb + g_Off.biomeNameOffset + 8u, outName, outNameCap);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        --g_HostSehProbeDepth;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        --g_HostSehProbeDepth;
+    }
+}
+
+void QueryGenericBiomeSafe(
+    const void* biomeSrc,
+    int32_t     wx,
+    int32_t     wy,
+    int32_t     wz,
+    uint16_t&   outBiomeId,
+    char*       outName,
+    size_t      outNameCap
+) noexcept {
+    outBiomeId = 8u;
+    if (outName && outNameCap > 0u) outName[0] = '\0';
+    if (biomeSrc == nullptr) return;
+    __try {
+        ++g_HostSehProbeDepth;
+        void* const* vtbl = *reinterpret_cast<void* const* const*>(biomeSrc);
+        if (IsReadableUserMemory(vtbl, (g_Off.biomeSourceGetBiomeVidx + 1u) * 8u, 7u)) {
+            using FnGetBiome = const void* (__fastcall*)(const void*, const GetBiomeOptionsRaw*);
+            auto fn = reinterpret_cast<FnGetBiome>(vtbl[g_Off.biomeSourceGetBiomeVidx]);
+            if (fn != nullptr) {
+                GetBiomeOptionsRaw opts{};
+                opts.x = wx; opts.y = wy; opts.z = wz;
+                const void* biome = fn(biomeSrc, &opts);
+                if (IsReadableUserMemory(biome, g_Off.biomeNameOffset + 32u)) {
+                    const auto* bb = static_cast<const uint8_t*>(biome);
+                    outBiomeId = *reinterpret_cast<const uint16_t*>(bb + g_Off.biomeIdOffset);
+                    if (outName && outNameCap > 0u) {
+                        if (!TryReadStdStringSafe(bb + g_Off.biomeNameOffset, outName, outNameCap)) {
+                            TryReadStdStringSafe(bb + g_Off.biomeNameOffset + 8u, outName, outNameCap);
+                        }
+                    }
+                }
+            }
+        }
+        --g_HostSehProbeDepth;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        --g_HostSehProbeDepth;
+    }
+}
+
+const char* CanonicalBiomeNameById(uint16_t biomeId) noexcept {
+    switch (biomeId) {
+    case 0u: case 24u: case 42u: case 43u: return "ocean";
+    case 44u: case 47u: return "warm_ocean";
+    case 45u: case 48u: return "lukewarm_ocean";
+    case 46u: case 49u: return "cold_ocean";
+    case 10u: case 50u: return "frozen_ocean";
+    case 1u: case 129u: return "plains";
+    case 2u: case 17u: case 130u: return "desert";
+    case 3u: case 34u: case 131u: case 162u: return "extreme_hills";
+    case 4u: case 18u: return "forest";
+    case 132u: return "flower_forest";
+    case 5u: case 19u: case 133u: return "taiga";
+    case 30u: case 31u: case 158u: return "cold_taiga";
+    case 32u: case 33u: case 160u: case 161u: return "mega_taiga";
+    case 6u: case 134u: return "swampland";
+    case 7u: return "river";
+    case 11u: return "frozen_river";
+    case 12u: case 13u: case 140u: return "ice_plains";
+    case 14u: case 15u: return "mushroom_island";
+    case 16u: return "beach";
+    case 25u: return "stone_beach";
+    case 26u: return "cold_beach";
+    case 21u: case 22u: case 23u: case 149u: case 151u: case 168u: case 169u: return "jungle";
+    case 27u: case 28u: case 155u: case 156u: return "birch_forest";
+    case 29u: case 157u: return "roofed_forest";
+    case 35u: case 36u: case 163u: case 164u: return "savanna";
+    case 37u: case 38u: case 39u: case 165u: case 166u: case 167u: return "mesa";
+    case 8u: return "hell";
+    case 9u: return "the_end";
+    case 178u: return "crimson_forest";
+    case 179u: return "warped_forest";
+    case 180u: return "soulsand_valley";
+    case 181u: return "basalt_deltas";
+    case 182u: return "meadow";
+    case 183u: return "grove";
+    case 184u: return "snowy_slopes";
+    case 185u: return "jagged_peaks";
+    case 186u: return "frozen_peaks";
+    case 187u: return "stony_peaks";
+    case 191u: return "mangrove_swamp";
+    case 192u: return "cherry_grove";
+    case 193u: return "pale_garden";
+    default: return "";
+    }
+}
+
+void ResolveOverworldSurfaceVisual(
+    const BlockVisualRegistry& reg,
+    uint16_t                   biomeId,
+    std::string_view           biomeName,
+    int16_t                    surfY,
+    int16_t                    seaLevel,
+    bool                       steepCliff,
+    uint32_t&                  outTopRgb,
+    uint32_t&                  outSideRgb,
+    uint8_t&                   outSpanFlags
+) noexcept {
+    auto has = [&](std::string_view sub) noexcept { return biomeName.find(sub) != std::string_view::npos; };
+    outSpanFlags = BEDROCK_SPAN_FLAG_SOLID;
+
+    const uint32_t stoneRgb = reg.ResolveBlockTopRgb("stone", 0x7D7E80u);
+    const uint32_t dirtRgb  = reg.ResolveBlockTopRgb("dirt", 0x866043u);
+
+    if (steepCliff && surfY > seaLevel + 2) {
+        if (has("badlands") || has("mesa")) {
+            static constexpr uint32_t kMesaBands[6] = { 0x9E5238u, 0xB8622Eu, 0xD2A96Eu, 0x8C3D2Bu, 0xC89558u, 0x723C2Eu };
+            outTopRgb  = kMesaBands[static_cast<uint32_t>(surfY + 64) % 6u];
+            outSideRgb = outTopRgb;
+            return;
+        }
+        outTopRgb  = stoneRgb;
+        outSideRgb = stoneRgb;
+        return;
+    }
+
+    if (has("stone_beach") || has("stony") || has("windswept_gravelly") ||
+        (surfY >= 120 && (has("windswept") || has("extreme_hills")))) {
+        outTopRgb  = stoneRgb;
+        outSideRgb = stoneRgb;
+        return;
+    }
+    if (has("snow") || has("frozen") || has("ice") || has("cold_taiga") || has("cold_beach") ||
+        has("jagged_peaks") || has("grove") ||
+        (surfY >= 145 && (has("peaks") || has("slopes") || has("mountain")))) {
+        outTopRgb  = has("ice_spikes") ? reg.ResolveBlockTopRgb("packed_ice", 0x8DB4FAu) : reg.ResolveBlockTopRgb("snow", 0xEFF5F9u);
+        outSideRgb = (surfY >= 130) ? stoneRgb : dirtRgb;
+        return;
+    }
+    if (has("desert") || has("beach")) {
+        outTopRgb  = reg.ResolveBlockTopRgb("sand", 0xDBD3A0u);
+        outSideRgb = reg.ResolveBlockSideRgb("sandstone", 0xD2C490u);
+        return;
+    }
+    if (has("badlands") || has("mesa")) {
+        if (surfY > 82) {
+            static constexpr uint32_t kMesaBands[6] = { 0x9E5238u, 0xB8622Eu, 0xD2A96Eu, 0x8C3D2Bu, 0xC89558u, 0x723C2Eu };
+            outTopRgb  = kMesaBands[static_cast<uint32_t>(surfY + 64) % 6u];
+            outSideRgb = outTopRgb;
+        } else {
+            outTopRgb  = reg.ResolveBlockTopRgb("red_sand", 0xBE662Au);
+            outSideRgb = reg.ResolveBlockSideRgb("red_sandstone", 0xB25A22u);
+        }
+        return;
+    }
+    if (has("mushroom")) {
+        outTopRgb  = reg.ResolveBlockTopRgb("mycelium", 0x6F6265u);
+        outSideRgb = dirtRgb;
+        return;
+    }
+    if (has("mangrove")) {
+        outTopRgb  = reg.ResolveBlockTopRgb("mud", 0x423E42u);
+        outSideRgb = outTopRgb;
+        return;
+    }
+    if (has("mega_taiga") || has("redwood") || has("old_growth_pine") || has("old_growth_spruce")) {
+        outTopRgb  = reg.ResolveBlockTopRgb("podzol", 0x74562Eu);
+        outSideRgb = dirtRgb;
+        return;
+    }
+
+    // Active-pack biome grass colormap + grass_side dirt face!
+    BedrockHostBiomeVisualV2 bv{};
+    uint8_t dummyCls = 0u;
+    uint32_t fallbackGrass = 0x91BD59u;
+    ClassifyBiomeSurface(biomeName, std::max<int16_t>(surfY, seaLevel + 1), seaLevel, dummyCls, fallbackGrass);
+    outTopRgb  = (reg.QueryBiomeVisualById(biomeId, bv) && bv.grassRgb24 != 0u) ? bv.grassRgb24 : fallbackGrass;
+    outSideRgb = reg.ResolveBlockSideRgb("grass", dirtRgb);
+    outSpanFlags = static_cast<uint8_t>(BEDROCK_SPAN_FLAG_SOLID | BEDROCK_SPAN_FLAG_GRASS_SIDE);
+}
+
+int32_t SampleOverworldGridV2Locked(
+    const void*          owGen,
+    const void*          biomeSrc,
+    int32_t              originBlockX,
+    int32_t              originBlockZ,
+    uint32_t             stepBlocks,
+    uint32_t             gridDim,
+    uint32_t             qualityFlags,
+    uint64_t             startEpoch,
+    BedrockHostColumnV2* outCols
+) noexcept {
+    const auto& reg = BlockVisualRegistry::Instance();
+    constexpr int16_t kSeaLevel = 62;
+    const int32_t halfStep = static_cast<int32_t>(stepBlocks / 2u);
+    const size_t totalCols = static_cast<size_t>(gridDim) * static_cast<size_t>(gridDim);
+
+    // Count unique chunks needed if EXACT_3D is requested (always exact 3D for legacy OverworldGenerator2d)
+    std::vector<std::pair<int32_t, int32_t>> uniqueChunks;
+    const bool wantExact3d = (!g_OwIsMultinoise) || (qualityFlags == BEDROCK_SAMPLE_QUALITY_EXACT_3D) || (stepBlocks == 1u);
+    if (wantExact3d && owGen != nullptr) {
+        uniqueChunks.reserve(64u);
+        for (uint32_t gz = 0u; gz < gridDim && uniqueChunks.size() <= 65u; ++gz) {
+            const int32_t cz = FloorDiv16(originBlockZ + static_cast<int32_t>(gz * stepBlocks) + halfStep);
+            for (uint32_t gx = 0u; gx < gridDim && uniqueChunks.size() <= 65u; ++gx) {
+                const int32_t cx = FloorDiv16(originBlockX + static_cast<int32_t>(gx * stepBlocks) + halfStep);
+                bool found = false;
+                for (const auto& c : uniqueChunks) {
+                    if (c.first == cx && c.second == cz) { found = true; break; }
+                }
+                if (!found) uniqueChunks.emplace_back(cx, cz);
+            }
+        }
+    }
+
+    const void* airPtr = GetMojangAirBlockPtrSafe();
+    const bool useExact3d = wantExact3d && !uniqueChunks.empty() && uniqueChunks.size() <= 64u && (airPtr != nullptr);
+
+    if (useExact3d) {
+        thread_local std::vector<const void*> tlsVol;
+        std::vector<int16_t> topSolidY(totalCols, -64);
+
+        // 1. Pre-query unique biome quarts once (lock-free ClimateParameters + BiomeRTree)
+        struct QuartBiome { uint16_t id = 1u; char name[48]{}; };
+        std::unordered_map<uint64_t, QuartBiome> qBiomes;
+        qBiomes.reserve(256u);
+        auto getBiomeFor = [&](int32_t wx, int32_t evalY, int32_t wz) -> const QuartBiome& {
+            const int32_t qx = FloorDiv4(wx);
+            const int32_t qz = FloorDiv4(wz);
+            const uint64_t key = (static_cast<uint64_t>(static_cast<uint32_t>(qx)) << 32u) |
+                                 static_cast<uint64_t>(static_cast<uint32_t>(qz));
+            auto it = qBiomes.find(key);
+            if (it != qBiomes.end()) return it->second;
+            QuartBiome qb{};
+            QueryOverworldBiomeAtQuartSafe(biomeSrc, qx, qz, evalY, qb.id, qb.name, sizeof(qb.name));
+            if (qb.name[0] == '\0') {
+                std::snprintf(qb.name, sizeof(qb.name), "%s", CanonicalBiomeNameById(qb.id));
+            }
+            return qBiomes.emplace(key, qb).first->second;
+        };
+
+        // 2. Run real Mojang prepareHeights once per unique chunk and extract multi-span columns!
+        constexpr uint32_t kOwHeight = 384u;
+        constexpr int32_t  kOwMinY   = -64;
+        uint32_t validCols = 0u;
+        for (size_t ci = 0u; ci < uniqueChunks.size(); ++ci) {
+            if (g_WorldEpoch.load(std::memory_order_acquire) != startEpoch) break;
+            const int32_t cx = uniqueChunks[ci].first;
+            const int32_t cz = uniqueChunks[ci].second;
+            if (!InvokePrepareHeightsChunkSafe(owGen, cx, cz, kOwHeight, airPtr, tlsVol)) continue;
+
+            for (uint32_t gz = 0u; gz < gridDim; ++gz) {
+                const int32_t wz = originBlockZ + static_cast<int32_t>(gz * stepBlocks) + halfStep;
+                if (FloorDiv16(wz) != cz) continue;
+                const uint32_t lz = static_cast<uint32_t>(wz - (cz << 4));
+                for (uint32_t gx = 0u; gx < gridDim; ++gx) {
+                    const int32_t wx = originBlockX + static_cast<int32_t>(gx * stepBlocks) + halfStep;
+                    if (FloorDiv16(wx) != cx) continue;
+                    const uint32_t lx = static_cast<uint32_t>(wx - (cx << 4));
+                    const size_t colBase = (static_cast<size_t>(lx) * 16u + lz) * kOwHeight;
+
+                    // Scan top-down to find water surface & up to 3 solid spans (captures overhangs & arches!)
+                    int32_t waterTop = -999, waterBot = -999;
+                    int32_t lavaTop  = -999, lavaBot  = -999;
+                    struct SolidRun { int16_t bot; int16_t top; };
+                    SolidRun runs[4]{};
+                    uint32_t runCount = 0u;
+
+                    bool inSolid = false;
+                    int32_t curTop = -999;
+                    int32_t airGap = 0;
+                    for (int32_t y = static_cast<int32_t>(kOwHeight) - 1; y >= 0; --y) {
+                        const RawBlockKind k = ClassifyRawBlockPtrFast(tlsVol[colBase + static_cast<size_t>(y)], airPtr);
+                        const int32_t wy = y + kOwMinY;
+                        if (k == RawBlockKind::Water) {
+                            if (waterTop == -999) waterTop = wy;
+                            waterBot = wy;
+                            if (inSolid) {
+                                if (runCount < 4u) runs[runCount++] = { static_cast<int16_t>(wy + 1), static_cast<int16_t>(curTop) };
+                                inSolid = false;
+                            }
+                            airGap = 0;
+                        } else if (k == RawBlockKind::Lava) {
+                            if (lavaTop == -999 && runCount == 0u) lavaTop = wy;
+                            if (lavaTop != -999) lavaBot = wy;
+                            if (inSolid) {
+                                if (runCount < 4u) runs[runCount++] = { static_cast<int16_t>(wy + 1), static_cast<int16_t>(curTop) };
+                                inSolid = false;
+                            }
+                            airGap = 0;
+                        } else if (k == RawBlockKind::Solid) {
+                            if (!inSolid) {
+                                // Merge tiny < 4 block cave slits into continuous terrain; preserve real overhangs >= 4 blocks!
+                                if (runCount > 0u && airGap < 4) {
+                                    inSolid = true;
+                                    curTop = runs[--runCount].top;
+                                } else {
+                                    inSolid = true;
+                                    curTop = wy;
+                                }
+                            }
+                            airGap = 0;
+                        } else {
+                            if (inSolid) {
+                                if (runCount < 4u) runs[runCount++] = { static_cast<int16_t>(wy + 1), static_cast<int16_t>(curTop) };
+                                inSolid = false;
+                            }
+                            ++airGap;
+                        }
+                    }
+                    if (inSolid && runCount < 4u) {
+                        runs[runCount++] = { static_cast<int16_t>(kOwMinY), static_cast<int16_t>(curTop) };
+                    }
+
+                    BedrockHostColumnV2& col = outCols[gz * gridDim + gx];
+                    col = {};
+                    const int16_t highestY = (runCount > 0u) ? runs[0].top : static_cast<int16_t>(kSeaLevel);
+                    topSolidY[gz * gridDim + gx] = highestY;
+
+                    const QuartBiome& qb = getBiomeFor(wx, std::max<int32_t>(highestY, kSeaLevel), wz);
+                    col.biomeId  = qb.id;
+                    col.treeKind = (waterTop > highestY) ? 0u : ClassifyBiomeTreeKind(qb.name, highestY, kSeaLevel);
+
+                    // Emit spans bottom-to-top (matches LodSection convention!)
+                    const uint32_t maxSolid = (waterTop > highestY || lavaTop > highestY) ? 3u : 4u;
+                    const uint32_t keepRuns = std::min(runCount, maxSolid);
+                    for (uint32_t ri = keepRuns; ri > 0u; --ri) {
+                        const SolidRun& sr = runs[ri - 1u];
+                        BedrockHostSpanV2 sp{};
+                        sp.yBottom = sr.bot;
+                        sp.yTop    = sr.top;
+                        sp.biomeId = qb.id;
+                        if (ri == 1u && waterTop <= sr.top) {
+                            // Exposed topmost terrain surface (colored after slope pass below)
+                            ResolveOverworldSurfaceVisual(reg, qb.id, qb.name, sr.top, kSeaLevel, false, sp.topRgb24, sp.sideRgb24, sp.flags);
+                        } else if (ri == 1u && waterTop > sr.top) {
+                            // Underwater seabed
+                            sp.topRgb24  = reg.ResolveBlockTopRgb("sand", 0x9E9676u);
+                            sp.sideRgb24 = reg.ResolveBlockTopRgb("stone", 0x7D7E80u);
+                            sp.flags     = BEDROCK_SPAN_FLAG_SOLID;
+                        } else {
+                            // Lower overhang / bedrock foundation
+                            sp.topRgb24  = reg.ResolveBlockTopRgb("stone", 0x7D7E80u);
+                            sp.sideRgb24 = sp.topRgb24;
+                            sp.flags     = BEDROCK_SPAN_FLAG_SOLID;
+                        }
+                        if (col.spanCount < BEDROCK_HOST_MAX_SPANS) col.spans[col.spanCount++] = sp;
+                    }
+                    if (waterTop > highestY && col.spanCount < BEDROCK_HOST_MAX_SPANS) {
+                        BedrockHostSpanV2 wsp{};
+                        wsp.yBottom = static_cast<int16_t>(std::max<int32_t>(waterBot, highestY + 1));
+                        wsp.yTop    = static_cast<int16_t>(waterTop);
+                        wsp.biomeId = qb.id;
+                        const bool frozen = (std::string_view(qb.name).find("frozen") != std::string_view::npos);
+                        if (frozen) {
+                            wsp.topRgb24  = reg.ResolveBlockTopRgb("ice", 0x9AD0F5u);
+                            wsp.sideRgb24 = wsp.topRgb24;
+                            wsp.flags     = BEDROCK_SPAN_FLAG_SOLID;
+                        } else {
+                            BedrockHostBiomeVisualV2 bv{};
+                            wsp.topRgb24  = reg.QueryBiomeVisualById(qb.id, bv) ? bv.waterRgb24 : 0x2B5EA8u;
+                            wsp.sideRgb24 = wsp.topRgb24;
+                            wsp.flags     = BEDROCK_SPAN_FLAG_WATER;
+                        }
+                        col.spans[col.spanCount++] = wsp;
+                    } else if (lavaTop > highestY && col.spanCount < BEDROCK_HOST_MAX_SPANS) {
+                        BedrockHostSpanV2 lsp{};
+                        lsp.yBottom     = static_cast<int16_t>(std::max<int32_t>(lavaBot, highestY + 1));
+                        lsp.yTop        = static_cast<int16_t>(lavaTop);
+                        lsp.biomeId     = qb.id;
+                        lsp.topRgb24    = reg.ResolveBlockTopRgb("lava", 0xF4701Cu);
+                        lsp.sideRgb24   = lsp.topRgb24;
+                        lsp.flags       = static_cast<uint8_t>(BEDROCK_SPAN_FLAG_SOLID | BEDROCK_SPAN_FLAG_EMISSIVE | BEDROCK_SPAN_FLAG_LAVA);
+                        lsp.blockLight4 = 15u;
+                        col.spans[col.spanCount++] = lsp;
+                    }
+                    if (col.spanCount > 0u) ++validCols;
+                }
+            }
+            ::SwitchToThread();
+        }
+
+        // 3. Slope-aware cliff stone / Badlands strata pass (pure O(N) neighbor gradient)
+        const float invStep = 1.0f / static_cast<float>(std::max(stepBlocks, 1u));
+        for (uint32_t gz = 0u; gz < gridDim; ++gz) {
+            for (uint32_t gx = 0u; gx < gridDim; ++gx) {
+                BedrockHostColumnV2& col = outCols[gz * gridDim + gx];
+                if (col.spanCount == 0u) continue;
+                BedrockHostSpanV2& topSp = col.spans[col.spanCount - 1u];
+                if ((topSp.flags & (BEDROCK_SPAN_FLAG_WATER | BEDROCK_SPAN_FLAG_LAVA)) != 0u) continue;
+                const int32_t hC = topSolidY[gz * gridDim + gx];
+                const int32_t hL = (gx > 0u) ? topSolidY[gz * gridDim + (gx - 1u)] : hC;
+                const int32_t hR = (gx + 1u < gridDim) ? topSolidY[gz * gridDim + (gx + 1u)] : hC;
+                const int32_t hD = (gz > 0u) ? topSolidY[(gz - 1u) * gridDim + gx] : hC;
+                const int32_t hU = (gz + 1u < gridDim) ? topSolidY[(gz + 1u) * gridDim + gx] : hC;
+                const float maxDelta = static_cast<float>(std::max({ std::abs(hR - hC), std::abs(hL - hC), std::abs(hU - hC), std::abs(hD - hC) })) * invStep;
+                if (maxDelta >= 2.2f) {
+                    const char* bn = CanonicalBiomeNameById(col.biomeId);
+                    ResolveOverworldSurfaceVisual(reg, col.biomeId, bn, topSp.yTop, kSeaLevel, true, topSp.topRgb24, topSp.sideRgb24, topSp.flags);
+                    col.treeKind = 0u; // No trees on sheer vertical cliff faces
+                }
+            }
+        }
+
+        if (validCols > 0u) {
+            if (g_LoggedSampleV2Epoch[0].exchange(startEpoch, std::memory_order_acq_rel) != startEpoch) {
+                const auto& c0 = outCols[0];
+                const int y0 = (c0.spanCount > 0u) ? c0.spans[c0.spanCount - 1u].yTop : 0;
+                HostLogFmt("INFO", "[HostWorldGenV2] Overworld 3D EXACT OK: chunks=%zu valid=%u/%zu firstY=%d spans=%u biomeId=%u",
+                           uniqueChunks.size(), validCols, totalCols, y0, c0.spanCount, c0.biomeId);
+            }
+            return 1;
+        }
+    }
+
+    // Fallback: fast quart-deduplicated ClimateParameters + pack-resolved surface visuals
+    std::vector<BedrockHostTerrainSampleV1> v1(totalCols);
+    uint32_t validCols = 0u;
+    for (uint32_t gz = 0u; gz < gridDim; ++gz) {
+        if (g_WorldEpoch.load(std::memory_order_acquire) != startEpoch) break;
+        const int32_t wz = originBlockZ + static_cast<int32_t>(gz * stepBlocks) + halfStep;
+        const int32_t qz = FloorDiv4(wz);
+        for (uint32_t gx = 0u; gx < gridDim; ++gx) {
+            const int32_t wx = originBlockX + static_cast<int32_t>(gx * stepBlocks) + halfStep;
+            const int32_t qx = FloorDiv4(wx);
+            char bName[64]{};
+            BedrockHostTerrainSampleV1 s{};
+            if (!SampleOverworldQuartSafe(owGen, biomeSrc, qx, qz, s, bName, sizeof(bName))) continue;
+            BedrockHostColumnV2& col = outCols[gz * gridDim + gx];
+            col = {};
+            col.biomeId  = s.biomeId;
+            col.treeKind = (s.flags >> 4u) & 0x0Fu;
+            const std::string_view bsv = bName[0] ? std::string_view(bName) : std::string_view(CanonicalBiomeNameById(s.biomeId));
+            if ((s.flags & BEDROCK_SAMPLE_FLAG_UNDERWATER) != 0u) {
+                BedrockHostSpanV2 bed{};
+                bed.yBottom   = -64;
+                bed.yTop      = std::min<int16_t>(s.surfaceY, kSeaLevel - 1);
+                bed.biomeId   = s.biomeId;
+                bed.topRgb24  = reg.ResolveBlockTopRgb("sand", 0x9E9676u);
+                bed.sideRgb24 = reg.ResolveBlockTopRgb("stone", 0x7D7E80u);
+                bed.flags     = BEDROCK_SPAN_FLAG_SOLID;
+                col.spans[col.spanCount++] = bed;
+
+                BedrockHostSpanV2 wat{};
+                wat.yBottom   = static_cast<int16_t>(bed.yTop + 1);
+                wat.yTop      = kSeaLevel;
+                wat.biomeId   = s.biomeId;
+                BedrockHostBiomeVisualV2 bv{};
+                wat.topRgb24  = reg.QueryBiomeVisualById(s.biomeId, bv) ? bv.waterRgb24 : s.rgb24;
+                wat.sideRgb24 = wat.topRgb24;
+                wat.flags     = (s.surfaceClass == BEDROCK_SURFACE_ICE) ? BEDROCK_SPAN_FLAG_SOLID : BEDROCK_SPAN_FLAG_WATER;
+                col.spans[col.spanCount++] = wat;
+            } else {
+                BedrockHostSpanV2 sp{};
+                sp.yBottom = -64;
+                sp.yTop    = s.surfaceY;
+                sp.biomeId = s.biomeId;
+                ResolveOverworldSurfaceVisual(reg, s.biomeId, bsv, s.surfaceY, kSeaLevel, false, sp.topRgb24, sp.sideRgb24, sp.flags);
+                col.spans[col.spanCount++] = sp;
+            }
+            ++validCols;
+        }
+    }
+    return (validCols > 0u) ? 1 : 0;
+}
+
+int32_t SampleNetherGridV2Locked(
+    const void*          netherGen,
+    const void*          biomeSrc,
+    int32_t              originBlockX,
+    int32_t              originBlockZ,
+    uint32_t             stepBlocks,
+    uint32_t             gridDim,
+    uint64_t             startEpoch,
+    BedrockHostColumnV2* outCols
+) noexcept {
+    if (netherGen == nullptr) return 0;
+    const void* airPtr = GetMojangAirBlockPtrSafe();
+    if (airPtr == nullptr) return 0;
+    const auto& reg = BlockVisualRegistry::Instance();
+
+    const int32_t halfStep = static_cast<int32_t>(stepBlocks / 2u);
+    std::vector<std::pair<int32_t, int32_t>> uniqueChunks;
+    uniqueChunks.reserve(64u);
+    for (uint32_t gz = 0u; gz < gridDim && uniqueChunks.size() <= 64u; ++gz) {
+        const int32_t cz = FloorDiv16(originBlockZ + static_cast<int32_t>(gz * stepBlocks) + halfStep);
+        for (uint32_t gx = 0u; gx < gridDim && uniqueChunks.size() <= 64u; ++gx) {
+            const int32_t cx = FloorDiv16(originBlockX + static_cast<int32_t>(gx * stepBlocks) + halfStep);
+            bool found = false;
+            for (const auto& c : uniqueChunks) { if (c.first == cx && c.second == cz) { found = true; break; } }
+            if (!found) uniqueChunks.emplace_back(cx, cz);
+        }
+    }
+
+    const uint32_t netherrackRgb = reg.ResolveBlockTopRgb("netherrack", 0x622626u);
+    const uint32_t crimsonTopRgb = reg.ResolveBlockTopRgb("crimson_nylium", 0x831F23u);
+    const uint32_t warpedTopRgb  = reg.ResolveBlockTopRgb("warped_nylium", 0x167E86u);
+    const uint32_t soulSandRgb   = reg.ResolveBlockTopRgb("soul_sand", 0x523E32u);
+    const uint32_t basaltRgb     = reg.ResolveBlockTopRgb("basalt", 0x4E4F54u);
+    const uint32_t lavaRgb       = reg.ResolveBlockTopRgb("lava", 0xF4701Cu);
+
+    std::unordered_map<uint64_t, uint16_t> qBiomes;
+    auto getNetherBiome = [&](int32_t wx, int32_t wy, int32_t wz) -> uint16_t {
+        const uint64_t key = (static_cast<uint64_t>(static_cast<uint32_t>(FloorDiv4(wx))) << 32u) |
+                             static_cast<uint64_t>(static_cast<uint32_t>(FloorDiv4(wz)));
+        if (auto it = qBiomes.find(key); it != qBiomes.end()) return it->second;
+        uint16_t bid = 8u;
+        char bname[48]{};
+        QueryGenericBiomeSafe(biomeSrc, wx, wy, wz, bid, bname, sizeof(bname));
+        qBiomes.emplace(key, bid);
+        return bid;
+    };
+
+    thread_local std::vector<const void*> tlsVol;
+    constexpr uint32_t kNetherHeight = 128u;
+    uint32_t validCols = 0u;
+
+    for (size_t ci = 0u; ci < uniqueChunks.size(); ++ci) {
+        if (g_WorldEpoch.load(std::memory_order_acquire) != startEpoch) break;
+        const int32_t cx = uniqueChunks[ci].first;
+        const int32_t cz = uniqueChunks[ci].second;
+        if (!InvokePrepareHeightsChunkSafe(netherGen, cx, cz, kNetherHeight, airPtr, tlsVol)) continue;
+
+        for (uint32_t gz = 0u; gz < gridDim; ++gz) {
+            const int32_t wz = originBlockZ + static_cast<int32_t>(gz * stepBlocks) + halfStep;
+            if (FloorDiv16(wz) != cz) continue;
+            const uint32_t lz = static_cast<uint32_t>(wz - (cz << 4));
+            for (uint32_t gx = 0u; gx < gridDim; ++gx) {
+                const int32_t wx = originBlockX + static_cast<int32_t>(gx * stepBlocks) + halfStep;
+                if (FloorDiv16(wx) != cx) continue;
+                const uint32_t lx = static_cast<uint32_t>(wx - (cx << 4));
+                const size_t colBase = (static_cast<size_t>(lx) * 16u + lz) * kNetherHeight;
+
+                BedrockHostColumnV2& col = outCols[gz * gridDim + gx];
+                col = {};
+                const uint16_t bid = getNetherBiome(wx, 48, wz);
+                col.biomeId = bid;
+
+                uint32_t floorTopRgb = netherrackRgb;
+                uint32_t wallRgb     = netherrackRgb;
+                if (bid == 178u)      { floorTopRgb = crimsonTopRgb; wallRgb = netherrackRgb; }
+                else if (bid == 179u) { floorTopRgb = warpedTopRgb;  wallRgb = netherrackRgb; }
+                else if (bid == 180u) { floorTopRgb = soulSandRgb;   wallRgb = soulSandRgb;   }
+                else if (bid == 181u) { floorTopRgb = basaltRgb;     wallRgb = basaltRgb;     }
+
+                // Scan bottom-up (y=0..127) to capture floor + lava sea (Y<=31) + ledges + ceiling!
+                RawBlockKind curKind = RawBlockKind::Air;
+                int32_t runBot = 0;
+                auto flushRun = [&](RawBlockKind k, int32_t bot, int32_t top) {
+                    if (k == RawBlockKind::Air || top < bot || col.spanCount >= BEDROCK_HOST_MAX_SPANS) return;
+                    BedrockHostSpanV2 sp{};
+                    sp.yBottom = static_cast<int16_t>(bot);
+                    sp.yTop    = static_cast<int16_t>(top);
+                    sp.biomeId = bid;
+                    if (k == RawBlockKind::Lava) {
+                        sp.topRgb24    = lavaRgb;
+                        sp.sideRgb24   = lavaRgb;
+                        sp.flags       = static_cast<uint8_t>(BEDROCK_SPAN_FLAG_SOLID | BEDROCK_SPAN_FLAG_EMISSIVE | BEDROCK_SPAN_FLAG_LAVA);
+                        sp.blockLight4 = 15u;
+                    } else {
+                        const bool isCeiling = (top >= 118 && bot > 35);
+                        sp.topRgb24  = isCeiling ? wallRgb : floorTopRgb;
+                        sp.sideRgb24 = wallRgb;
+                        sp.flags     = static_cast<uint8_t>(BEDROCK_SPAN_FLAG_SOLID | (isCeiling ? BEDROCK_SPAN_FLAG_CEILING : 0u));
+                    }
+                    col.spans[col.spanCount++] = sp;
+                };
+
+                for (int32_t y = 0; y < static_cast<int32_t>(kNetherHeight); ++y) {
+                    const RawBlockKind k = ClassifyRawBlockPtrFast(tlsVol[colBase + static_cast<size_t>(y)], airPtr);
+                    if (k != curKind) {
+                        if (curKind != RawBlockKind::Air) flushRun(curKind, runBot, y - 1);
+                        curKind = k;
+                        runBot  = y;
+                    }
+                }
+                if (curKind != RawBlockKind::Air) flushRun(curKind, runBot, static_cast<int32_t>(kNetherHeight) - 1);
+                if (col.spanCount > 0u) ++validCols;
+            }
+        }
+        ::SwitchToThread();
+    }
+
+    if (validCols > 0u && g_LoggedSampleV2Epoch[1].exchange(startEpoch, std::memory_order_acq_rel) != startEpoch) {
+        HostLogFmt("INFO", "[HostWorldGenV2] Nether 3D EXACT OK: chunks=%zu valid=%u/%zu firstSpans=%u biomeId=%u",
+                   uniqueChunks.size(), validCols, static_cast<size_t>(gridDim) * gridDim,
+                   outCols[0].spanCount, outCols[0].biomeId);
+    }
+    return (validCols > 0u) ? 1 : 0;
+}
+
+int32_t SampleEndGridV2Locked(
+    const void*          endGen,
+    int32_t              originBlockX,
+    int32_t              originBlockZ,
+    uint32_t             stepBlocks,
+    uint32_t             gridDim,
+    uint64_t             startEpoch,
+    BedrockHostColumnV2* outCols
+) noexcept {
+    if (endGen == nullptr || g_Off.rvaEndGenGetHeights == 0u) return 0;
+    const auto& reg = BlockVisualRegistry::Instance();
+    const uint32_t endStoneRgb = reg.ResolveBlockTopRgb("end_stone", 0xDBDE9Eu);
+    const uint32_t obsidianRgb = reg.ResolveBlockTopRgb("obsidian", 0x1B1429u);
+
+    const int32_t halfStep = static_cast<int32_t>(stepBlocks / 2u);
+    std::vector<std::pair<int32_t, int32_t>> uniqueChunks;
+    uniqueChunks.reserve(64u);
+    for (uint32_t gz = 0u; gz < gridDim && uniqueChunks.size() <= 64u; ++gz) {
+        const int32_t cz = FloorDiv16(originBlockZ + static_cast<int32_t>(gz * stepBlocks) + halfStep);
+        for (uint32_t gx = 0u; gx < gridDim && uniqueChunks.size() <= 64u; ++gx) {
+            const int32_t cx = FloorDiv16(originBlockX + static_cast<int32_t>(gx * stepBlocks) + halfStep);
+            bool found = false;
+            for (const auto& c : uniqueChunks) { if (c.first == cx && c.second == cz) { found = true; break; } }
+            if (!found) uniqueChunks.emplace_back(cx, cz);
+        }
+    }
+
+    float hGrid[297]{}; // 3 x 3 x 33 (8x4x8 blocks/cell over Y=0..128)
+    uint32_t validCols = 0u;
+
+    for (size_t ci = 0u; ci < uniqueChunks.size(); ++ci) {
+        if (g_WorldEpoch.load(std::memory_order_acquire) != startEpoch) break;
+        const int32_t cx = uniqueChunks[ci].first;
+        const int32_t cz = uniqueChunks[ci].second;
+        if (!InvokeEndGetHeightsSafe(endGen, cx, cz, hGrid)) continue;
+
+        for (uint32_t gz = 0u; gz < gridDim; ++gz) {
+            const int32_t wz = originBlockZ + static_cast<int32_t>(gz * stepBlocks) + halfStep;
+            if (FloorDiv16(wz) != cz) continue;
+            const uint32_t lz = static_cast<uint32_t>(wz - (cz << 4));
+            const uint32_t czCell = lz >> 3u; // 0 or 1
+            const float fz = static_cast<float>(lz & 7u) * 0.125f;
+
+            for (uint32_t gx = 0u; gx < gridDim; ++gx) {
+                const int32_t wx = originBlockX + static_cast<int32_t>(gx * stepBlocks) + halfStep;
+                if (FloorDiv16(wx) != cx) continue;
+                const uint32_t lx = static_cast<uint32_t>(wx - (cx << 4));
+                const uint32_t cxCell = lx >> 3u; // 0 or 1
+                const float fx = static_cast<float>(lx & 7u) * 0.125f;
+
+                const uint32_t idx00 = (cxCell * 3u + czCell) * 33u;
+                const uint32_t idx10 = ((cxCell + 1u) * 3u + czCell) * 33u;
+                const uint32_t idx01 = idx00 + 33u;
+                const uint32_t idx11 = idx10 + 33u;
+
+                BedrockHostColumnV2& col = outCols[gz * gridDim + gx];
+                col = {};
+                col.biomeId = 9u; // the_end
+
+                bool inSolid = false;
+                int32_t runBot = 0;
+                for (uint32_t cy = 0u; cy < 32u; ++cy) {
+                    const float d000 = hGrid[idx00 + cy], d001 = hGrid[idx00 + cy + 1u];
+                    const float d100 = hGrid[idx10 + cy], d101 = hGrid[idx10 + cy + 1u];
+                    const float d010 = hGrid[idx01 + cy], d011 = hGrid[idx01 + cy + 1u];
+                    const float d110 = hGrid[idx11 + cy], d111 = hGrid[idx11 + cy + 1u];
+                    const float dBot = (d000 * (1.0f - fx) + d100 * fx) * (1.0f - fz) + (d010 * (1.0f - fx) + d110 * fx) * fz;
+                    const float dTop = (d001 * (1.0f - fx) + d101 * fx) * (1.0f - fz) + (d011 * (1.0f - fx) + d111 * fx) * fz;
+                    for (uint32_t sy = 0u; sy < 4u; ++sy) {
+                        const int32_t y = static_cast<int32_t>(cy * 4u + sy);
+                        const float dens = dBot + (dTop - dBot) * (static_cast<float>(sy) * 0.25f);
+                        const bool solid = (dens > 0.0f);
+                        if (solid && !inSolid) {
+                            inSolid = true;
+                            runBot  = y;
+                        } else if (!solid && inSolid) {
+                            inSolid = false;
+                            if (col.spanCount < BEDROCK_HOST_MAX_SPANS) {
+                                col.spans[col.spanCount++] = BedrockHostSpanV2{
+                                    static_cast<int16_t>(runBot), static_cast<int16_t>(y - 1),
+                                    endStoneRgb, endStoneRgb, 9u, BEDROCK_SPAN_FLAG_SOLID, 0u
+                                };
+                            }
+                        }
+                    }
+                }
+                if (inSolid && col.spanCount < BEDROCK_HOST_MAX_SPANS) {
+                    col.spans[col.spanCount++] = BedrockHostSpanV2{
+                        static_cast<int16_t>(runBot), 127,
+                        endStoneRgb, endStoneRgb, 9u, BEDROCK_SPAN_FLAG_SOLID, 0u
+                    };
+                }
+
+                // Iconic End Obsidian Pillar ring around (0, 0) at r=43 blocks (10 pillars)
+                const int32_t distSq = wx * wx + wz * wz;
+                if (distSq >= 1300 && distSq <= 2500 && col.spanCount > 0u) {
+                    for (int pi = 0; pi < 10; ++pi) {
+                        const double ang = static_cast<double>(pi) * (2.0 * 3.14159265358979323846 / 10.0);
+                        const int32_t px = static_cast<int32_t>(std::lround(42.0 * std::cos(ang)));
+                        const int32_t pz = static_cast<int32_t>(std::lround(42.0 * std::sin(ang)));
+                        const int32_t r  = 2 + (pi % 3);
+                        const int32_t dx = wx - px, dz = wz - pz;
+                        if (dx * dx + dz * dz <= r * r) {
+                            const int16_t pillarTop = static_cast<int16_t>(76 + (pi * 3));
+                            if (col.spanCount < BEDROCK_HOST_MAX_SPANS) {
+                                col.spans[col.spanCount++] = BedrockHostSpanV2{
+                                    col.spans[col.spanCount - 1u].yTop, pillarTop,
+                                    obsidianRgb, obsidianRgb, 9u, BEDROCK_SPAN_FLAG_SOLID, 0u
+                                };
+                            }
+                            break;
+                        }
+                    }
+                }
+
+                if (col.spanCount > 0u) ++validCols;
+            }
+        }
+    }
+
+    if (validCols > 0u && g_LoggedSampleV2Epoch[2].exchange(startEpoch, std::memory_order_acq_rel) != startEpoch) {
+        HostLogFmt("INFO", "[HostWorldGenV2] TheEnd 3D EXACT OK: chunks=%zu valid=%u/%zu",
+                   uniqueChunks.size(), validCols, static_cast<size_t>(gridDim) * gridDim);
+    }
+    return 1; // Void columns in The End are valid!
+}
+
+// ============================================================================
+// BedrockHostApiV2 C-ABI Exports
+// ============================================================================
+
+int32_t Api_GetDimensionInfo(int32_t dimId, BedrockHostDimensionInfoV2* outInfo) {
+    if (outInfo == nullptr || outInfo->structSize < sizeof(BedrockHostDimensionInfoV2)) return 0;
+    *outInfo = {};
+    outInfo->structSize  = sizeof(BedrockHostDimensionInfoV2);
+    outInfo->abiVersion  = BEDROCK_HOST_API_ABI_V2;
+    outInfo->dimensionId = dimId;
+
+    ::AcquireSRWLockShared(&g_GenLock);
+    outInfo->samplerCaps = ComputeSamplerMaskLocked();
+    const bool isFlat = (g_FlatGenPtr != nullptr);
+    ::ReleaseSRWLockShared(&g_GenLock);
+
+    if (dimId == 1) {
+        outInfo->minY     = 0;
+        outInfo->maxY     = 128;
+        outInfo->seaLevel = 31;
+        outInfo->flags    = BEDROCK_DIM_FLAG_NETHER | BEDROCK_DIM_FLAG_HAS_CEILING;
+        return 1;
+    }
+    if (dimId == 2) {
+        outInfo->minY     = 0;
+        outInfo->maxY     = 128;
+        outInfo->seaLevel = 0;
+        outInfo->flags    = BEDROCK_DIM_FLAG_END;
+        return 1;
+    }
+    outInfo->minY     = -64;
+    outInfo->maxY     = 320;
+    outInfo->seaLevel = 62;
+    outInfo->flags    = BEDROCK_DIM_FLAG_HAS_SKYLIGHT | (isFlat ? BEDROCK_DIM_FLAG_FLAT : 0u);
+    return 1;
+}
+
+int32_t Api_SampleColumnGridV2(
+    int32_t              dimId,
+    int32_t              originBlockX,
+    int32_t              originBlockZ,
+    uint32_t             stepBlocks,
+    uint32_t             gridDim,
+    uint32_t             qualityFlags,
+    BedrockHostColumnV2* outCols
+) {
+    if (outCols == nullptr || gridDim == 0u || gridDim > 64u || stepBlocks == 0u) return 0;
+    const size_t n = static_cast<size_t>(gridDim) * static_cast<size_t>(gridDim);
+    std::memset(outCols, 0, n * sizeof(BedrockHostColumnV2));
+
+    BedrockHostWorldMetaV1 meta{};
+    meta.structSize = sizeof(meta);
+    const bool haveMeta = (Api_GetWorldMetadata(&meta) != 0);
+
+    const uint64_t startEpoch = g_WorldEpoch.load(std::memory_order_acquire);
+    ::AcquireSRWLockShared(&g_GenLock);
+
+    int32_t ok = 0;
+    if (dimId == 0 && (g_FlatGenPtr != nullptr || (haveMeta && meta.generatorType == 2))) {
+        int16_t flatY = -60;
+        uint8_t flatCls = BEDROCK_SURFACE_GRASS;
+        uint32_t flatRgb = BlockVisualRegistry::Instance().ResolveBlockTopRgb("grass", 0x79AE4Eu);
+        if (haveMeta && meta.flatLayersJson[0] != '\0') {
+            ParseFlatSurfaceSummary(meta.flatLayersJson, flatY, flatCls, flatRgb);
+        }
+        const uint32_t sideRgb = BlockVisualRegistry::Instance().ResolveBlockSideRgb("grass", 0x866043u);
+        for (size_t i = 0u; i < n; ++i) {
+            outCols[i].spanCount = 1u;
+            outCols[i].biomeId   = 1u;
+            outCols[i].spans[0]  = BedrockHostSpanV2{ -64, flatY, flatRgb, sideRgb, 1u, BEDROCK_SPAN_FLAG_SOLID, 0u };
+        }
+        ok = 1;
+    } else if (dimId == 0 && g_OwGenPtr != nullptr) {
+        ok = SampleOverworldGridV2Locked(g_OwGenPtr, g_OwBiomeSrcPtr, originBlockX, originBlockZ, stepBlocks, gridDim, qualityFlags, startEpoch, outCols);
+    } else if (dimId == 1 && g_NetherGenPtr != nullptr) {
+        ok = SampleNetherGridV2Locked(g_NetherGenPtr, g_NetherBiomeSrcPtr, originBlockX, originBlockZ, stepBlocks, gridDim, startEpoch, outCols);
+    } else if (dimId == 2 && g_EndGenPtr != nullptr) {
+        ok = SampleEndGridV2Locked(g_EndGenPtr, originBlockX, originBlockZ, stepBlocks, gridDim, startEpoch, outCols);
+    }
+
+    ::ReleaseSRWLockShared(&g_GenLock);
+    return ok;
+}
+
+uint32_t Api_GetBlockVisualEpoch(void) {
+    return BlockVisualRegistry::Instance().Epoch();
+}
+
+int32_t Api_QueryBlockVisualByName(const char* fullName, BedrockHostBlockVisualV2* outVis) {
+    if (fullName == nullptr || outVis == nullptr) return 0;
+    return BlockVisualRegistry::Instance().QueryBlockVisualByName(fullName, *outVis) ? 1 : 0;
+}
+
+int32_t Api_QueryBiomeVisualById(uint16_t biomeId, BedrockHostBiomeVisualV2* outVis) {
+    if (outVis == nullptr) return 0;
+    return BlockVisualRegistry::Instance().QueryBiomeVisualById(biomeId, *outVis) ? 1 : 0;
+}
+
+int32_t Api_GetCutoutMaskBuffer(const uint32_t** outWords, uint32_t* outWordCount, uint32_t* outMaskCount) {
+    return BlockVisualRegistry::Instance().GetCutoutMaskBuffer(outWords, outWordCount, outMaskCount) ? 1 : 0;
+}
+
+uint32_t Api_LookupCutoutMaskId(const char* shortName) {
+    if (shortName == nullptr) return 0u;
+    return BlockVisualRegistry::Instance().LookupCutoutMaskId(shortName);
+}
+
+void Api_NotifyActiveWorldPath(const wchar_t* worldDirPath) {
+    BlockVisualRegistry::Instance().NotifyActiveWorldPath(worldDirPath);
+}
+
 static const BedrockHostApiV1 g_HostApiTable = {
     sizeof(BedrockHostApiV1),
     BEDROCK_HOST_API_ABI_V1,
@@ -1329,6 +2597,24 @@ static const BedrockHostApiV1 g_HostApiTable = {
     &Api_BeginSehProbe,
     &Api_EndSehProbe
 };
+
+static const BedrockHostApiV2 g_HostApiV2Table = {
+    sizeof(BedrockHostApiV2),
+    BEDROCK_HOST_API_ABI_V2,
+    &g_HostApiTable,
+    &Api_GetDimensionInfo,
+    &Api_SampleColumnGridV2,
+    &Api_GetBlockVisualEpoch,
+    &Api_QueryBlockVisualByName,
+    &Api_QueryBiomeVisualById,
+    &Api_GetCutoutMaskBuffer,
+    &Api_LookupCutoutMaskId,
+    &Api_NotifyActiveWorldPath
+};
+
+void RegistryLogCallback(const char* level, const char* msg) {
+    WriteUnifiedLog("HOST", level, msg);
+}
 
 DWORD WINAPI HostInitThread(LPVOID) {
     if (g_Initialized.exchange(true, std::memory_order_acq_rel)) return 0u;
@@ -1345,28 +2631,35 @@ DWORD WINAPI HostInitThread(LPVOID) {
     RegisterVehModRange(::GetModuleHandleW(nullptr), "Minecraft.Windows.exe");
     RegisterVehModRange(g_SelfModule, "BedrockInjector.dll");
     g_VehHandle = ::AddVectoredExceptionHandler(1u, HostVehHandler);
-    HostLogFmt("INFO", "=== BedrockInjector.dll Host Runtime v1.2 starting (PID=%lu) ===", ::GetCurrentProcessId());
+    HostLogFmt("INFO", "=== BedrockInjector.dll Host Runtime v2.0 starting (PID=%lu) ===", ::GetCurrentProcessId());
+
+    // Start asynchronous active resource-pack + colormap + cutout mask scan immediately (< 30 ms)
+    BlockVisualRegistry::Instance().InitializeAsync(&RegistryLogCallback);
 
     if (LoadHostOffsets() && g_Off.verified) {
         MH_Initialize();
-        void* ctorTarget = reinterpret_cast<void*>(g_Off.moduleBase + g_Off.rvaOwGenCtor);
-        void* dtorTarget = reinterpret_cast<void*>(g_Off.moduleBase + g_Off.rvaOwGenDtor);
-        if (MH_CreateHook(ctorTarget, reinterpret_cast<void*>(&DetourOwGenCtor), reinterpret_cast<void**>(&g_OrigOwGenCtor)) == MH_OK &&
-            MH_EnableHook(ctorTarget) == MH_OK) {
-            HostLogFmt("INFO", "[HostHooks] Hooked OverworldGeneratorMultinoise::ctor @ 0x%llX",
-                       static_cast<unsigned long long>(g_Off.rvaOwGenCtor));
-        } else {
-            HostLogFmt("WARN", "[HostHooks] Failed to hook OverworldGeneratorMultinoise::ctor");
-        }
-        if (MH_CreateHook(dtorTarget, reinterpret_cast<void*>(&DetourOwGenDtor), reinterpret_cast<void**>(&g_OrigOwGenDtor)) == MH_OK &&
-            MH_EnableHook(dtorTarget) == MH_OK) {
-            HostLogFmt("INFO", "[HostHooks] Hooked OverworldGeneratorMultinoise::dtor @ 0x%llX",
-                       static_cast<unsigned long long>(g_Off.rvaOwGenDtor));
-        } else {
-            HostLogFmt("WARN", "[HostHooks] Failed to hook OverworldGeneratorMultinoise::dtor");
-        }
+        auto installHook = [&](uintptr_t rva, void* detour, void** orig, const char* label) {
+            if (rva == 0u) return;
+            void* target = reinterpret_cast<void*>(g_Off.moduleBase + rva);
+            if (MH_CreateHook(target, detour, orig) == MH_OK && MH_EnableHook(target) == MH_OK) {
+                HostLogFmt("INFO", "[HostHooks] Hooked %s @ 0x%llX", label, static_cast<unsigned long long>(rva));
+            } else {
+                HostLogFmt("WARN", "[HostHooks] Failed to hook %s @ 0x%llX", label, static_cast<unsigned long long>(rva));
+            }
+        };
+
+        installHook(g_Off.rvaOwGenCtor,     reinterpret_cast<void*>(&DetourOwGenCtor),     reinterpret_cast<void**>(&g_OrigOwGenCtor),     "OverworldGeneratorMultinoise::ctor");
+        installHook(g_Off.rvaOwGenDtor,     reinterpret_cast<void*>(&DetourOwGenDtor),     reinterpret_cast<void**>(&g_OrigOwGenDtor),     "OverworldGeneratorMultinoise::dtor");
+        installHook(g_Off.rvaOw2dGenCtor,   reinterpret_cast<void*>(&DetourOw2dGenCtor),   reinterpret_cast<void**>(&g_OrigOw2dGenCtor),   "OverworldGenerator2d::ctor");
+        installHook(g_Off.rvaOw2dGenDtor,   reinterpret_cast<void*>(&DetourOw2dGenDtor),   reinterpret_cast<void**>(&g_OrigOw2dGenDtor),   "OverworldGenerator2d::dtor");
+        installHook(g_Off.rvaNetherGenCtor, reinterpret_cast<void*>(&DetourNetherGenCtor), reinterpret_cast<void**>(&g_OrigNetherGenCtor), "NetherGenerator::ctor");
+        installHook(g_Off.rvaNetherGenDtor, reinterpret_cast<void*>(&DetourNetherGenDtor), reinterpret_cast<void**>(&g_OrigNetherGenDtor), "NetherGenerator::dtor");
+        installHook(g_Off.rvaEndGenCtor,    reinterpret_cast<void*>(&DetourEndGenCtor),    reinterpret_cast<void**>(&g_OrigEndGenCtor),    "TheEndGenerator::ctor");
+        installHook(g_Off.rvaEndGenDtor,    reinterpret_cast<void*>(&DetourEndGenDtor),    reinterpret_cast<void**>(&g_OrigEndGenDtor),    "TheEndGenerator::dtor");
+        installHook(g_Off.rvaFlatGenCtor,   reinterpret_cast<void*>(&DetourFlatGenCtor),   reinterpret_cast<void**>(&g_OrigFlatGenCtor),   "FlatWorldGenerator::ctor");
+        installHook(g_Off.rvaFlatGenDtor,   reinterpret_cast<void*>(&DetourFlatGenDtor),   reinterpret_cast<void**>(&g_OrigFlatGenDtor),   "FlatWorldGenerator::dtor");
     }
-    HostLogFmt("INFO", "=== BedrockInjector.dll Host Runtime ready (BedrockHostApiV1 + Unified Log/VEH active) ===");
+    HostLogFmt("INFO", "=== BedrockInjector.dll Host Runtime ready (BedrockHostApiV1 + V2 + BlockVisualRegistry + All-Dim 3D Gen active) ===");
     return 0u;
 }
 
@@ -1382,6 +2675,17 @@ extern "C" __declspec(dllexport) const BedrockHostApiV1* BedrockInjector_QueryHo
         bedrockinjector::host::RegisterVehModRange(hLod, "BedrockLOD.dll");
     }
     return &bedrockinjector::host::g_HostApiTable;
+}
+
+extern "C" __declspec(dllexport) const BedrockHostApiV2* BedrockInjector_QueryHostApiV2(uint32_t abiVersion) {
+    if (abiVersion != BEDROCK_HOST_API_ABI_V2) return nullptr;
+    if (HMODULE hVpt = ::GetModuleHandleW(L"VibrantPT.dll")) {
+        bedrockinjector::host::RegisterVehModRange(hVpt, "VibrantPT.dll");
+    }
+    if (HMODULE hLod = ::GetModuleHandleW(L"BedrockLOD.dll")) {
+        bedrockinjector::host::RegisterVehModRange(hLod, "BedrockLOD.dll");
+    }
+    return &bedrockinjector::host::g_HostApiV2Table;
 }
 
 BOOL WINAPI DllMain(HINSTANCE hinst, DWORD reason, LPVOID reserved) {

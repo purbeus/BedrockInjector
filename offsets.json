@@ -1,5 +1,5 @@
 {
-  "schema_version": 1,
+  "schema_version": 2,
   "versions": {
     "6B1C57C1_149EE000": {
       "version_name": "1.26.7101.0",
@@ -7,11 +7,21 @@
         "OverworldGeneratorMultinoise::ctor": "0x07F6F1D0",
         "OverworldGeneratorMultinoise::dtor": "0x07FB8CA0",
         "OverworldGeneratorMultinoise::getPreliminarySurfaceLevel": "0x07F823F0",
+        "OverworldGenerator2d::ctor": "0x07F67F80",
+        "OverworldGenerator2d::dtor": "0x07FB89A0",
+        "NetherGenerator::ctor": "0x07F36450",
+        "NetherGenerator::dtor": "0x07FB85C0",
+        "TheEndGenerator::ctor": "0x07F93970",
+        "TheEndGenerator::dtor": "0x07FB8DF0",
+        "TheEndGenerator::getHeights": "0x07F95700",
+        "FlatWorldGenerator::ctor": "0x0807C610",
+        "FlatWorldGenerator::dtor": "0x0808D270",
         "ClimateParameters::sampleTargetPoint": "0x07F320C0",
         "BiomeRTree::search": "0x07EBC870",
         "LevelData::_getValue": "0x020D41E0",
         "LevelData::sGeneratorKey": "0x139EE708",
-        "LevelData::sSpawnPosKey": "0x139EE518"
+        "LevelData::sSpawnPosKey": "0x139EE518",
+        "BedrockBlockTypes::mAir": "0x13A658D8"
       },
       "structs": {
         "dimLevel": 192,
@@ -24,9 +34,16 @@
         "levelDataFlatOptions": 976,
         "levelDataFastGenVal": 1584,
         "levelDataFastGenFlag": 1588,
+        "wgPrepareHeightsVidx": 46,
+        "wgGetBiomeSourceVidx": 49,
         "owGenPrelimSubobjOffset": 112,
         "owGenPrelimSurfVidx": 1,
         "owGenGetBiomeSourceVidx": 49,
+        "netherGenBiomeSrcOffset": 592,
+        "endGenBiomeSrcOffset": 568,
+        "flatGenPrototypeBlocksOffset": 384,
+        "flatGenPrototypeHeightOffset": 404,
+        "flatGenBiomeSrcOffset": 440,
         "biomeSourceGetBiomeVidx": 12,
         "biomeSrcClimatePtr": 8,
         "biomeSrcRTreeRoot": 40,
@@ -34,7 +51,10 @@
         "biomeSrcRTreeValid": 200,
         "rtreeNodeBiomePtr": 136,
         "biomeIdOffset": 360,
-        "biomeNameOffset": 408
+        "biomeNameOffset": 408,
+        "blockTypeOffset": 104,
+        "blockTypeNameInfoOffset": 152,
+        "blockNameStrOffset": 88
       }
     }
   }
