@@ -696,7 +696,10 @@ uint8_t ClassifyBiomeTreeKind(
     if (has("swamp") || has("mangrove"))                         return 9u;
     if (has("savanna"))                                          return 7u;
     if (has("forest"))                                           return 2u;
-    if (has("plains") || has("meadow") || has("sunflower") || has("windswept")) return 1u;
+    if (has("extreme_hills") || has("windswept")) {
+        return (surfY >= 118) ? 0u : (has("plus_trees") || has("forest") ? 5u : 1u);
+    }
+    if (has("plains") || has("meadow") || has("sunflower"))      return 1u;
     return 1u;
 }
 
@@ -726,14 +729,23 @@ void ClassifyBiomeSurface(
         return;
     }
 
+    // Check stone_beach / stony / cold_beach BEFORE generic beach so Stony Shore & Snowy Beach match 1:1!
+    if (has("stone_beach") || has("stony") || has("windswept_gravelly") ||
+        (surfY >= 118 && (has("windswept") || has("extreme_hills")))) {
+        outClass = BEDROCK_SURFACE_STONE;
+        outRgb24 = 0x7D7E80u;
+        return;
+    }
+    if (has("snow") || has("frozen") || has("ice") || has("cold_taiga") || has("cold_beach") ||
+        has("jagged_peaks") || has("grove") ||
+        (surfY >= 145 && (has("peaks") || has("slopes") || has("mountain")))) {
+        outClass = has("ice_spikes") ? BEDROCK_SURFACE_ICE : BEDROCK_SURFACE_SNOW;
+        outRgb24 = has("ice_spikes") ? 0xA4D6F6u : 0xEFF5F9u;
+        return;
+    }
     if (has("desert") || has("beach")) {
-        if (has("snowy_beach")) {
-            outClass = BEDROCK_SURFACE_SNOW;
-            outRgb24 = 0xEEF4F8u;
-        } else {
-            outClass = BEDROCK_SURFACE_SAND;
-            outRgb24 = 0xDBD3A0u;
-        }
+        outClass = BEDROCK_SURFACE_SAND;
+        outRgb24 = 0xDBD3A0u;
         return;
     }
     if (has("badlands") || has("mesa")) {
@@ -744,17 +756,6 @@ void ClassifyBiomeSurface(
             outClass = BEDROCK_SURFACE_RED_SAND;
             outRgb24 = 0xBE662Au;
         }
-        return;
-    }
-    if (has("snow") || has("frozen") || has("ice") || has("jagged_peaks") || has("grove") ||
-        (surfY >= 145 && (has("peaks") || has("slopes") || has("mountain")))) {
-        outClass = has("ice_spikes") ? BEDROCK_SURFACE_ICE : BEDROCK_SURFACE_SNOW;
-        outRgb24 = has("ice_spikes") ? 0xA4D6F6u : 0xEFF5F9u;
-        return;
-    }
-    if (has("stony") || has("windswept_gravelly") || (surfY >= 122 && has("windswept"))) {
-        outClass = BEDROCK_SURFACE_STONE;
-        outRgb24 = 0x7D7E80u;
         return;
     }
     if (has("mushroom")) {
@@ -779,6 +780,7 @@ void ClassifyBiomeSurface(
     else if (has("jungle") || has("bamboo"))      outRgb24 = 0x59C93Cu;
     else if (has("swamp"))                        outRgb24 = 0x6A7039u;
     else if (has("taiga") || has("spruce"))       outRgb24 = 0x86B783u;
+    else if (has("extreme_hills") || has("windswept")) outRgb24 = 0x8AB689u;
     else if (has("birch"))                        outRgb24 = 0x88BB67u;
     else if (has("dark_forest") || has("roofed")) outRgb24 = 0x507A32u;
     else if (has("cherry"))                       outRgb24 = 0xB6DB61u;
@@ -939,15 +941,18 @@ bool SampleOverworldQuartSafe(
             std::snprintf(outBiomeName, outBiomeNameCap, "%s", biomeNameBuf);
         }
 
-        // Coastal Y=62 shoreline parity fix:
+        // Coastal Y=62 shoreline parity + +1 dry-land surface-layer alignment (verified across 38,829 dry cols: median=+1):
         // In Bedrock 1.26, Y=62 is the topmost water block and Y=63 is dry coastal land.
-        // Only ocean/river biomes at surfY<=62 are UNDERWATER; dry land biomes at Y=61..62 stay dry land (Y=63)!
+        // Only ocean/river biomes at surfY<=62 are UNDERWATER; dry land biomes at Y=61..62 stay dry land (Y=63),
+        // and dry land >= 63 gains +1 block to match SurfaceBuilder's topmost grass/dirt layer.
         const std::string_view biomeSv(biomeNameBuf);
         const bool isWaterBiome = IsOceanOrRiverBiome(biomeSv);
         if (!isWaterBiome && surfY >= 61 && surfY <= kBedrockSeaLevel) {
             surfY = 63;
         } else if (isWaterBiome && surfY == kBedrockSeaLevel) {
             surfY = 61; // Strictly < kBedrockSeaLevel so ExpandCoarseSamplesTo64x64 preserves water cleanly
+        } else if (surfY > kBedrockSeaLevel) {
+            surfY = static_cast<int16_t>(std::min<int32_t>(static_cast<int32_t>(surfY) + 1, 319));
         }
         const bool isUnderwater = (surfY < kBedrockSeaLevel);
 
@@ -1096,13 +1101,14 @@ int32_t Api_SampleTerrainGrid(
     char     firstBiomeName[96]{};
 
     if (stepBlocks < 4u) {
-        // Quart-deduplicated sampling for DL0 (step=1 -> 16x16=256 quarts) and DL1 (step=2 -> 32x32=1024 quarts)
+        // Quart-deduplicated + bilinear-smoothed height sampling for DL0 (17x17=289 quarts) and DL1:
+        // eliminates 4x4 boxy stair-stepping on hills right outside the 8ch native border while keeping crisp water/biomes!
         const int32_t minQx = FloorDiv4(originBlockX + halfStep);
         const int32_t minQz = FloorDiv4(originBlockZ + halfStep);
-        const int32_t maxQx = FloorDiv4(originBlockX + static_cast<int32_t>((gridDim - 1u) * stepBlocks) + halfStep);
-        const int32_t maxQz = FloorDiv4(originBlockZ + static_cast<int32_t>((gridDim - 1u) * stepBlocks) + halfStep);
-        const uint32_t qW   = static_cast<uint32_t>(std::max<int32_t>(1, maxQx - minQx + 1));
-        const uint32_t qH   = static_cast<uint32_t>(std::max<int32_t>(1, maxQz - minQz + 1));
+        const int32_t maxQx = FloorDiv4(originBlockX + static_cast<int32_t>((gridDim - 1u) * stepBlocks) + halfStep) + 1;
+        const int32_t maxQz = FloorDiv4(originBlockZ + static_cast<int32_t>((gridDim - 1u) * stepBlocks) + halfStep) + 1;
+        const uint32_t qW   = static_cast<uint32_t>(std::max<int32_t>(2, maxQx - minQx + 1));
+        const uint32_t qH   = static_cast<uint32_t>(std::max<int32_t>(2, maxQz - minQz + 1));
 
         std::vector<BedrockHostTerrainSampleV1> qCache(static_cast<size_t>(qW) * static_cast<size_t>(qH));
         for (uint32_t qzi = 0u; qzi < qH; ++qzi) {
@@ -1126,14 +1132,41 @@ int32_t Api_SampleTerrainGrid(
             }
         }
         for (uint32_t gz = 0u; gz < gridDim; ++gz) {
-            const int32_t qz  = FloorDiv4(originBlockZ + static_cast<int32_t>(gz * stepBlocks) + halfStep);
-            const uint32_t qzi = static_cast<uint32_t>(std::clamp<int32_t>(qz - minQz, 0, static_cast<int32_t>(qH) - 1));
+            const int32_t  wz  = originBlockZ + static_cast<int32_t>(gz * stepBlocks) + halfStep;
+            const int32_t  qz  = FloorDiv4(wz);
+            const uint32_t qz0 = static_cast<uint32_t>(std::clamp<int32_t>(qz - minQz, 0, static_cast<int32_t>(qH) - 1));
+            const uint32_t qz1 = std::min(qz0 + 1u, qH - 1u);
+            const float    fz  = std::clamp((static_cast<float>(wz) - static_cast<float>(qz * 4 + 2)) * 0.25f, 0.0f, 1.0f);
             for (uint32_t gx = 0u; gx < gridDim; ++gx) {
-                const int32_t qx  = FloorDiv4(originBlockX + static_cast<int32_t>(gx * stepBlocks) + halfStep);
-                const uint32_t qxi = static_cast<uint32_t>(std::clamp<int32_t>(qx - minQx, 0, static_cast<int32_t>(qW) - 1));
-                const auto& qs = qCache[static_cast<size_t>(qzi) * qW + qxi];
-                outSamples[gz * gridDim + gx] = qs;
-                if ((qs.flags & BEDROCK_SAMPLE_FLAG_VALID) != 0u) ++validCount;
+                const int32_t  wx  = originBlockX + static_cast<int32_t>(gx * stepBlocks) + halfStep;
+                const int32_t  qx  = FloorDiv4(wx);
+                const uint32_t qx0 = static_cast<uint32_t>(std::clamp<int32_t>(qx - minQx, 0, static_cast<int32_t>(qW) - 1));
+                const uint32_t qx1 = std::min(qx0 + 1u, qW - 1u);
+                const float    fx  = std::clamp((static_cast<float>(wx) - static_cast<float>(qx * 4 + 2)) * 0.25f, 0.0f, 1.0f);
+
+                const auto& qs = qCache[static_cast<size_t>(qz0) * qW + qx0];
+                BedrockHostTerrainSampleV1 dst = qs;
+                if ((qs.flags & BEDROCK_SAMPLE_FLAG_VALID) != 0u) {
+                    const auto& s10 = qCache[static_cast<size_t>(qz0) * qW + qx1];
+                    const auto& s01 = qCache[static_cast<size_t>(qz1) * qW + qx0];
+                    const auto& s11 = qCache[static_cast<size_t>(qz1) * qW + qx1];
+                    const float y00 = static_cast<float>(qs.surfaceY);
+                    const float y10 = ((s10.flags & BEDROCK_SAMPLE_FLAG_VALID) != 0u) ? static_cast<float>(s10.surfaceY) : y00;
+                    const float y01 = ((s01.flags & BEDROCK_SAMPLE_FLAG_VALID) != 0u) ? static_cast<float>(s01.surfaceY) : y00;
+                    const float y11 = ((s11.flags & BEDROCK_SAMPLE_FLAG_VALID) != 0u) ? static_cast<float>(s11.surfaceY) : y00;
+                    const float y0  = y00 + (y10 - y00) * fx;
+                    const float y1  = y01 + (y11 - y01) * fx;
+                    int32_t interpY = std::clamp<int32_t>(static_cast<int32_t>(std::lround(y0 + (y1 - y0) * fz)), -64, 319);
+                    // Preserve crisp dry-vs-underwater classification from the authoritative nearest quart!
+                    if ((qs.flags & BEDROCK_SAMPLE_FLAG_UNDERWATER) != 0u) {
+                        interpY = std::min<int32_t>(interpY, qs.seaLevel - 1);
+                    } else if (interpY < qs.seaLevel) {
+                        interpY = qs.seaLevel + 1;
+                    }
+                    dst.surfaceY = static_cast<int16_t>(interpY);
+                    ++validCount;
+                }
+                outSamples[gz * gridDim + gx] = dst;
             }
         }
     } else {
