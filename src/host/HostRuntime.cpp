@@ -1930,12 +1930,30 @@ void ResolveOverworldSurfaceVisual(
         return;
     }
 
-    // Active-pack biome grass colormap + grass_side dirt face!
+    // Active-pack biome grass colormap * grass_top grayscale texture luminance (~0.78) + grass_side dirt face!
     BedrockHostBiomeVisualV2 bv{};
     uint8_t dummyCls = 0u;
     uint32_t fallbackGrass = 0x91BD59u;
     ClassifyBiomeSurface(biomeName, std::max<int16_t>(surfY, seaLevel + 1), seaLevel, dummyCls, fallbackGrass);
-    outTopRgb  = (reg.QueryBiomeVisualById(biomeId, bv) && bv.grassRgb24 != 0u) ? bv.grassRgb24 : fallbackGrass;
+    const uint32_t rawGrass = (reg.QueryBiomeVisualById(biomeId, bv) && bv.grassRgb24 != 0u) ? bv.grassRgb24 : fallbackGrass;
+    BedrockHostBlockVisualV2 gBlock{};
+    uint32_t texLuma255 = 199u; // ~0.78 vanilla grass_top grayscale average
+    if (reg.QueryBlockVisualByName("grass", gBlock) && gBlock.valid != 0u && gBlock.topRgb24 != 0u) {
+        if (gBlock.tintMode == 0u) {
+            outTopRgb    = gBlock.topRgb24;
+            outSideRgb   = (gBlock.sideRgb24 != 0u) ? gBlock.sideRgb24 : dirtRgb;
+            outSpanFlags = static_cast<uint8_t>(BEDROCK_SPAN_FLAG_SOLID | BEDROCK_SPAN_FLAG_GRASS_SIDE);
+            return;
+        }
+        const uint32_t gr = (gBlock.topRgb24 >> 16u) & 0xFFu;
+        const uint32_t gg = (gBlock.topRgb24 >> 8u)  & 0xFFu;
+        const uint32_t gb =  gBlock.topRgb24         & 0xFFu;
+        texLuma255 = std::clamp<uint32_t>((gr + gg + gb) / 3u, 140u, 224u);
+    }
+    const uint32_t rr = (((rawGrass >> 16u) & 0xFFu) * texLuma255) / 255u;
+    const uint32_t rg = (((rawGrass >> 8u)  & 0xFFu) * texLuma255) / 255u;
+    const uint32_t rb = (( rawGrass         & 0xFFu) * texLuma255) / 255u;
+    outTopRgb  = (rr << 16u) | (rg << 8u) | rb;
     outSideRgb = reg.ResolveBlockSideRgb("grass", dirtRgb);
     outSpanFlags = static_cast<uint8_t>(BEDROCK_SPAN_FLAG_SOLID | BEDROCK_SPAN_FLAG_GRASS_SIDE);
 }
