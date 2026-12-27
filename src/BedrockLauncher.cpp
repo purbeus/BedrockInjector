@@ -6,19 +6,24 @@
 #endif
 #include <Windows.h>
 #include <AclAPI.h>
+#include <bcrypt.h>
 #include <CommCtrl.h>
 #include <sddl.h>
 #include <shellapi.h>
+#include <TlHelp32.h>
+#include <winhttp.h>
 
 #include "Manifest.h"
 
 #include <algorithm>
+#include <cctype>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <memory>
 #include <sstream>
 #include <string>
 #include <utility>
@@ -26,6 +31,9 @@
 
 namespace bedrockinjector {
 namespace {
+
+constexpr const char* kDefaultAppVersion = "1.1.0";
+constexpr const char* kDefaultUpdateRepo = "purbeus/BedrockInjector";
 
 constexpr int kIdChkVibrantPt   = 101;
 constexpr int kIdChkBedrockLod  = 102;
@@ -39,11 +47,25 @@ constexpr int kIdBtnPacks       = 114;
 constexpr int kIdBtnLogs        = 115;
 constexpr int kIdBtnSeeder      = 116;
 constexpr int kIdBtnCache       = 117;
+constexpr int kIdBtnUpdate      = 118;
 
+constexpr int kIdLblTitle       = 200;
 constexpr int kIdLblPeStatus    = 201;
 constexpr int kIdLblAclStatus   = 202;
 constexpr int kIdLblPackDesc    = 203;
 constexpr int kIdLblStatus      = 204;
+
+struct GithubReleaseInfo {
+    bool        valid       = false;
+    bool        hasUpdate   = false;
+    std::string tagName;
+    std::string cleanVer;
+    std::string htmlUrl;
+    std::string zipName;
+    std::string zipUrl;
+    uint64_t    zipSize     = 0ull;
+    std::string sumsUrl;
+};
 
 struct PackEntry {
     std::string id;
@@ -90,6 +112,11 @@ struct LauncherState {
 
     std::wstring           peStatusText;
     bool                   aclOk = false;
+
+    std::string            installedVersion = kDefaultAppVersion;
+    std::string            updateRepo       = kDefaultUpdateRepo;
+    GithubReleaseInfo      latestRelease;
+    bool                   updateBusy       = false;
 
     HWND                   hwnd      = nullptr;
     HFONT                  fontTitle = nullptr;
@@ -470,6 +497,439 @@ void ScanState() {
     g_State.aclOk = CheckAppContainerAcl(g_State.rootDir) &&
                     CheckAppContainerAcl(g_State.logsDir) &&
                     CheckAppContainerAcl(g_State.lodCacheDir);
+
+    // Installed version (version.txt override if present, else compiled kDefaultAppVersion)
+    g_State.installedVersion = kDefaultAppVersion;
+    const std::string verTxt = ReadUtf8File(g_State.rootDir / L"version.txt");
+    if (!verTxt.empty()) {
+        std::string trimmed;
+        for (char c : verTxt) {
+            if (c != '\r' && c != '\n' && c != ' ' && c != '\t') trimmed.push_back(c);
+        }
+        if (!trimmed.empty() && trimmed.size() <= 32u) {
+            if (trimmed[0] == 'v' || trimmed[0] == 'V') trimmed.erase(0u, 1u);
+            if (!trimmed.empty()) g_State.installedVersion = trimmed;
+        }
+    }
+    g_State.updateRepo = kDefaultUpdateRepo;
+    const std::string manTxt = ReadUtf8File(g_State.manifestPath);
+    std::string customRepo;
+    if (ExtractJsonStringField(manTxt, "updaterRepo", customRepo) &&
+        customRepo.find('/') != std::string::npos && customRepo.size() <= 96u) {
+        g_State.updateRepo = customRepo;
+    }
+}
+
+std::string StripLeadingV(const std::string& v) {
+    if (!v.empty() && (v[0] == 'v' || v[0] == 'V')) return v.substr(1u);
+    return v;
+}
+
+int CompareSemVer(const std::string& aRaw, const std::string& bRaw) {
+    const std::string a = StripLeadingV(aRaw);
+    const std::string b = StripLeadingV(bRaw);
+    size_t ia = 0u, ib = 0u;
+    for (int part = 0; part < 4; ++part) {
+        uint64_t va = 0ull, vb = 0ull;
+        bool hasA = false, hasB = false;
+        while (ia < a.size() && a[ia] >= '0' && a[ia] <= '9') {
+            va = va * 10ull + static_cast<uint64_t>(a[ia++] - '0');
+            hasA = true;
+        }
+        while (ib < b.size() && b[ib] >= '0' && b[ib] <= '9') {
+            vb = vb * 10ull + static_cast<uint64_t>(b[ib++] - '0');
+            hasB = true;
+        }
+        if (!hasA && !hasB) break;
+        if (va != vb) return (va > vb) ? 1 : -1;
+        if (ia < a.size() && a[ia] == '.') ++ia;
+        if (ib < b.size() && b[ib] == '.') ++ib;
+    }
+    return 0;
+}
+
+bool IsProcessRunningByName(const wchar_t* exeName) {
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0u);
+    if (snap == INVALID_HANDLE_VALUE) return false;
+    PROCESSENTRY32W pe{};
+    pe.dwSize = sizeof(pe);
+    bool found = false;
+    if (Process32FirstW(snap, &pe)) {
+        do {
+            if (_wcsicmp(pe.szExeFile, exeName) == 0) {
+                found = true;
+                break;
+            }
+        } while (Process32NextW(snap, &pe));
+    }
+    CloseHandle(snap);
+    return found;
+}
+
+bool IsAllowedGithubHost(const std::wstring& host) {
+    static constexpr const wchar_t* kAllowed[] = {
+        L"api.github.com",
+        L"github.com",
+        L"objects.githubusercontent.com",
+        L"release-assets.githubusercontent.com",
+        L"codeload.github.com",
+        L"uploads.github.com",
+    };
+    for (const wchar_t* h : kAllowed) {
+        if (_wcsicmp(host.c_str(), h) == 0) return true;
+    }
+    return false;
+}
+
+struct ParsedHttpsUrl {
+    std::wstring host;
+    std::wstring pathAndQuery;
+    INTERNET_PORT port = INTERNET_DEFAULT_HTTPS_PORT;
+    bool ok = false;
+};
+
+ParsedHttpsUrl ParseStrictGithubHttpsUrl(const std::string& urlUtf8) {
+    ParsedHttpsUrl out{};
+    const std::wstring wurl = Utf8ToWide(urlUtf8);
+    if (wurl.empty()) return out;
+    URL_COMPONENTSW uc{};
+    uc.dwStructSize = sizeof(uc);
+    wchar_t hostBuf[256]{};
+    wchar_t pathBuf[2048]{};
+    wchar_t extraBuf[1024]{};
+    uc.lpszHostName      = hostBuf;
+    uc.dwHostNameLength  = static_cast<DWORD>(std::size(hostBuf));
+    uc.lpszUrlPath       = pathBuf;
+    uc.dwUrlPathLength   = static_cast<DWORD>(std::size(pathBuf));
+    uc.lpszExtraInfo     = extraBuf;
+    uc.dwExtraInfoLength = static_cast<DWORD>(std::size(extraBuf));
+    if (!WinHttpCrackUrl(wurl.c_str(), static_cast<DWORD>(wurl.size()), 0u, &uc)) return out;
+    if (uc.nScheme != INTERNET_SCHEME_HTTPS) return out;
+    out.host = std::wstring(uc.lpszHostName, uc.dwHostNameLength);
+    if (!IsAllowedGithubHost(out.host)) return out;
+    out.pathAndQuery = std::wstring(uc.lpszUrlPath, uc.dwUrlPathLength) +
+                       std::wstring(uc.lpszExtraInfo, uc.dwExtraInfoLength);
+    if (out.pathAndQuery.empty()) out.pathAndQuery = L"/";
+    out.port = uc.nPort ? uc.nPort : INTERNET_DEFAULT_HTTPS_PORT;
+    out.ok   = true;
+    return out;
+}
+
+bool WinHttpFetchGithub(
+    const std::string&           startUrl,
+    const wchar_t*               acceptHdr,
+    DWORD                        timeoutMs,
+    std::string*                 outMemory,
+    const std::filesystem::path* outFilePath,
+    size_t                       maxBytes,
+    HWND                         progressHwnd,
+    UINT                         progressMsg,
+    std::wstring&                outErr
+) {
+    std::string curUrl = startUrl;
+    const std::wstring ua = L"BedrockLauncher/" + Utf8ToWide(g_State.installedVersion);
+
+    HINTERNET hSession = WinHttpOpen(ua.c_str(), WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+                                     WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0u);
+    if (hSession == nullptr) {
+        outErr = L"WinHTTP initialization failed.";
+        return false;
+    }
+    WinHttpSetTimeouts(hSession, static_cast<int>(timeoutMs), static_cast<int>(timeoutMs),
+                       static_cast<int>(timeoutMs), static_cast<int>(std::max<DWORD>(timeoutMs, 30000u)));
+    DWORD secProto = WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2 | WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_3;
+    WinHttpSetOption(hSession, WINHTTP_OPTION_SECURE_PROTOCOLS, &secProto, sizeof(secProto));
+
+    bool ok = false;
+    for (int hop = 0; hop < 6; ++hop) {
+        const ParsedHttpsUrl u = ParseStrictGithubHttpsUrl(curUrl);
+        if (!u.ok) {
+            outErr = L"Blocked non-GitHub or non-HTTPS URL during update.";
+            break;
+        }
+        HINTERNET hConn = WinHttpConnect(hSession, u.host.c_str(), u.port, 0u);
+        if (hConn == nullptr) {
+            outErr = L"Failed to connect to GitHub (" + u.host + L").";
+            break;
+        }
+        HINTERNET hReq = WinHttpOpenRequest(hConn, L"GET", u.pathAndQuery.c_str(), nullptr,
+                                            WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE);
+        if (hReq == nullptr) {
+            WinHttpCloseHandle(hConn);
+            outErr = L"Failed to create HTTPS request.";
+            break;
+        }
+        // Disable auto-redirect so every redirect hop is explicitly validated against IsAllowedGithubHost!
+        DWORD redirPol = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
+        WinHttpSetOption(hReq, WINHTTP_OPTION_REDIRECT_POLICY, &redirPol, sizeof(redirPol));
+        if (acceptHdr != nullptr && acceptHdr[0] != L'\0') {
+            std::wstring hdr = std::wstring(L"Accept: ") + acceptHdr + L"\r\n";
+            WinHttpAddRequestHeaders(hReq, hdr.c_str(), static_cast<DWORD>(hdr.size()), WINHTTP_ADDREQ_FLAG_ADD);
+        }
+
+        if (!WinHttpSendRequest(hReq, WINHTTP_NO_ADDITIONAL_HEADERS, 0u, WINHTTP_NO_REQUEST_DATA, 0u, 0u, 0u) ||
+            !WinHttpReceiveResponse(hReq, nullptr)) {
+            const DWORD err = GetLastError();
+            WinHttpCloseHandle(hReq);
+            WinHttpCloseHandle(hConn);
+            outErr = L"GitHub request failed (WinHTTP err=" + std::to_wstring(err) + L").";
+            break;
+        }
+
+        DWORD statusCode = 0u;
+        DWORD scSize     = sizeof(statusCode);
+        WinHttpQueryHeaders(hReq, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                            WINHTTP_HEADER_NAME_BY_INDEX, &statusCode, &scSize, WINHTTP_NO_HEADER_INDEX);
+
+        if (statusCode == 301u || statusCode == 302u || statusCode == 303u || statusCode == 307u || statusCode == 308u) {
+            wchar_t locBuf[2048]{};
+            DWORD locBytes = sizeof(locBuf) - sizeof(wchar_t);
+            if (!WinHttpQueryHeaders(hReq, WINHTTP_QUERY_LOCATION, WINHTTP_HEADER_NAME_BY_INDEX,
+                                     locBuf, &locBytes, WINHTTP_NO_HEADER_INDEX)) {
+                WinHttpCloseHandle(hReq);
+                WinHttpCloseHandle(hConn);
+                outErr = L"Redirect response missing Location header.";
+                break;
+            }
+            const int utf8Len = WideCharToMultiByte(CP_UTF8, 0, locBuf, -1, nullptr, 0, nullptr, nullptr);
+            std::string nextUrl;
+            if (utf8Len > 1) {
+                nextUrl.resize(static_cast<size_t>(utf8Len - 1));
+                WideCharToMultiByte(CP_UTF8, 0, locBuf, -1, nextUrl.data(), utf8Len - 1, nullptr, nullptr);
+            }
+            WinHttpCloseHandle(hReq);
+            WinHttpCloseHandle(hConn);
+            curUrl = std::move(nextUrl);
+            continue;
+        }
+
+        if (statusCode == 404u) {
+            WinHttpCloseHandle(hReq);
+            WinHttpCloseHandle(hConn);
+            outErr = L"No published GitHub release found yet.";
+            break;
+        }
+        if (statusCode != 200u) {
+            WinHttpCloseHandle(hReq);
+            WinHttpCloseHandle(hConn);
+            outErr = L"GitHub returned HTTP " + std::to_wstring(statusCode) + L".";
+            break;
+        }
+
+        uint64_t totalLen = 0ull;
+        wchar_t clBuf[64]{};
+        DWORD clBytes = sizeof(clBuf) - sizeof(wchar_t);
+        if (WinHttpQueryHeaders(hReq, WINHTTP_QUERY_CONTENT_LENGTH, WINHTTP_HEADER_NAME_BY_INDEX,
+                                clBuf, &clBytes, WINHTTP_NO_HEADER_INDEX)) {
+            totalLen = std::wcstoull(clBuf, nullptr, 10);
+        }
+
+        std::ofstream ofs;
+        if (outFilePath != nullptr) {
+            std::error_code ec;
+            if (outFilePath->has_parent_path()) std::filesystem::create_directories(outFilePath->parent_path(), ec);
+            ofs.open(*outFilePath, std::ios::binary | std::ios::trunc);
+            if (!ofs.is_open()) {
+                WinHttpCloseHandle(hReq);
+                WinHttpCloseHandle(hConn);
+                outErr = L"Failed to open download destination file.";
+                break;
+            }
+        }
+        if (outMemory != nullptr) outMemory->clear();
+
+        std::vector<char> buf(65536u);
+        uint64_t received = 0ull;
+        ULONGLONG lastUiMs = 0ull;
+        bool readOk = true;
+        for (;;) {
+            DWORD avail = 0u;
+            if (!WinHttpQueryDataAvailable(hReq, &avail)) { readOk = false; break; }
+            if (avail == 0u) break;
+            while (avail > 0u) {
+                const DWORD toRead = std::min<DWORD>(avail, static_cast<DWORD>(buf.size()));
+                DWORD got = 0u;
+                if (!WinHttpReadData(hReq, buf.data(), toRead, &got)) { readOk = false; break; }
+                if (got == 0u) break;
+                received += got;
+                if (received > maxBytes) {
+                    readOk = false;
+                    outErr = L"Download exceeded safety size limit.";
+                    break;
+                }
+                if (outMemory != nullptr) outMemory->append(buf.data(), got);
+                if (outFilePath != nullptr) {
+                    ofs.write(buf.data(), static_cast<std::streamsize>(got));
+                    if (!ofs.good()) { readOk = false; outErr = L"Disk write failed during download."; break; }
+                }
+                avail -= got;
+                if (progressHwnd != nullptr && progressMsg != 0u) {
+                    const ULONGLONG now = GetTickCount64();
+                    if (now - lastUiMs >= 150ull) {
+                        lastUiMs = now;
+                        const uint32_t mbDone = static_cast<uint32_t>(received / (1024ull * 1024ull));
+                        const uint32_t mbTot  = static_cast<uint32_t>(totalLen / (1024ull * 1024ull));
+                        PostMessageW(progressHwnd, progressMsg, static_cast<WPARAM>(mbDone), static_cast<LPARAM>(mbTot));
+                    }
+                }
+            }
+            if (!readOk) break;
+        }
+        if (outFilePath != nullptr) {
+            ofs.flush();
+            ofs.close();
+        }
+        WinHttpCloseHandle(hReq);
+        WinHttpCloseHandle(hConn);
+        if (!readOk && outErr.empty()) outErr = L"Network error while reading response from GitHub.";
+        ok = readOk;
+        break;
+    }
+
+    WinHttpCloseHandle(hSession);
+    return ok;
+}
+
+bool ComputeFileSha256Hex(const std::filesystem::path& filePath, std::string& outHex) {
+    outHex.clear();
+    BCRYPT_ALG_HANDLE hAlg = nullptr;
+    BCRYPT_HASH_HANDLE hHash = nullptr;
+    if (BCryptOpenAlgorithmProvider(&hAlg, BCRYPT_SHA256_ALGORITHM, nullptr, 0u) != 0) return false;
+
+    DWORD objLen = 0u, hashLen = 0u, cbData = 0u;
+    if (BCryptGetProperty(hAlg, BCRYPT_OBJECT_LENGTH, reinterpret_cast<PUCHAR>(&objLen), sizeof(objLen), &cbData, 0u) != 0 ||
+        BCryptGetProperty(hAlg, BCRYPT_HASH_LENGTH, reinterpret_cast<PUCHAR>(&hashLen), sizeof(hashLen), &cbData, 0u) != 0 ||
+        hashLen != 32u) {
+        BCryptCloseAlgorithmProvider(hAlg, 0u);
+        return false;
+    }
+
+    std::vector<UCHAR> hashObj(objLen);
+    if (BCryptCreateHash(hAlg, &hHash, hashObj.data(), objLen, nullptr, 0u, 0u) != 0) {
+        BCryptCloseAlgorithmProvider(hAlg, 0u);
+        return false;
+    }
+
+    std::ifstream ifs(filePath, std::ios::binary);
+    bool ok = ifs.is_open();
+    std::vector<char> chunk(65536u);
+    while (ok && ifs) {
+        ifs.read(chunk.data(), static_cast<std::streamsize>(chunk.size()));
+        const std::streamsize n = ifs.gcount();
+        if (n > 0) {
+            if (BCryptHashData(hHash, reinterpret_cast<PUCHAR>(chunk.data()), static_cast<ULONG>(n), 0u) != 0) {
+                ok = false;
+            }
+        }
+    }
+
+    UCHAR digest[32]{};
+    if (ok && BCryptFinishHash(hHash, digest, 32u, 0u) == 0) {
+        static constexpr char kHex[] = "0123456789ABCDEF";
+        outHex.reserve(64u);
+        for (int i = 0; i < 32; ++i) {
+            outHex.push_back(kHex[(digest[i] >> 4u) & 0xFu]);
+            outHex.push_back(kHex[ digest[i]        & 0xFu]);
+        }
+    } else {
+        ok = false;
+    }
+
+    BCryptDestroyHash(hHash);
+    BCryptCloseAlgorithmProvider(hAlg, 0u);
+    return ok;
+}
+
+bool ParseGithubReleaseJson(const std::string& json, GithubReleaseInfo& out) {
+    out = {};
+    if (!ExtractJsonStringField(json, "tag_name", out.tagName) || out.tagName.empty()) return false;
+    out.cleanVer = StripLeadingV(out.tagName);
+    ExtractJsonStringField(json, "html_url", out.htmlUrl);
+
+    // Scan "assets": [ { ... }, { ... } ] objects with string-aware brace matching
+    const size_t assetsKey = json.find("\"assets\"");
+    if (assetsKey != std::string::npos) {
+        const size_t arrBeg = json.find('[', assetsKey);
+        if (arrBeg != std::string::npos) {
+            int arrDepth = 0;
+            int objDepth = 0;
+            size_t objStart = std::string::npos;
+            bool inStr = false;
+            for (size_t i = arrBeg; i < json.size(); ++i) {
+                const char c = json[i];
+                if (inStr) {
+                    if (c == '\\' && i + 1u < json.size()) { ++i; continue; }
+                    if (c == '"') inStr = false;
+                    continue;
+                }
+                if (c == '"') { inStr = true; continue; }
+                if (c == '[') { ++arrDepth; continue; }
+                if (c == ']') {
+                    --arrDepth;
+                    if (arrDepth <= 0) break;
+                    continue;
+                }
+                if (arrDepth == 1 && c == '{') {
+                    if (objDepth == 0) objStart = i;
+                    ++objDepth;
+                } else if (arrDepth == 1 && c == '}') {
+                    --objDepth;
+                    if (objDepth == 0 && objStart != std::string::npos) {
+                        const std::string obj = json.substr(objStart, i - objStart + 1u);
+                        std::string aName, aUrl;
+                        if (ExtractJsonStringField(obj, "name", aName) &&
+                            ExtractJsonStringField(obj, "browser_download_url", aUrl)) {
+                            std::string loName = aName;
+                            for (char& ch : loName) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+                            if (loName == "sha256sums.txt") {
+                                out.sumsUrl = aUrl;
+                            } else if (loName.size() > 4u && loName.substr(loName.size() - 4u) == ".zip") {
+                                const bool prefer = (loName.find("bedrockinjector-suite") != std::string::npos);
+                                if (out.zipUrl.empty() || prefer) {
+                                    out.zipName = aName;
+                                    out.zipUrl  = aUrl;
+                                    int sz = 0;
+                                    if (ExtractJsonIntField(obj, "size", sz) && sz > 0) {
+                                        out.zipSize = static_cast<uint64_t>(sz);
+                                    }
+                                }
+                            }
+                        }
+                        objStart = std::string::npos;
+                    }
+                }
+            }
+        }
+    }
+
+    out.valid     = !out.tagName.empty();
+    out.hasUpdate = out.valid && (CompareSemVer(out.cleanVer, g_State.installedVersion) > 0);
+    return out.valid;
+}
+
+bool ExtractExpectedSha256(const std::string& sumsTxt, const std::string& fileName, std::string& outHash) {
+    outHash.clear();
+    std::istringstream iss(sumsTxt);
+    std::string line;
+    while (std::getline(iss, line)) {
+        while (!line.empty() && (line.back() == '\r' || line.back() == '\n' || line.back() == ' ')) line.pop_back();
+        if (line.size() < 66u || line[0] == '#') continue;
+        const std::string h = line.substr(0u, 64u);
+        bool hexOk = true;
+        for (char c : h) {
+            if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F'))) { hexOk = false; break; }
+        }
+        if (!hexOk) continue;
+        size_t p = 64u;
+        while (p < line.size() && (line[p] == ' ' || line[p] == '\t' || line[p] == '*')) ++p;
+        const std::string fn = line.substr(p);
+        if (_stricmp(fn.c_str(), fileName.c_str()) == 0) {
+            outHash = h;
+            for (char& c : outHash) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+            return true;
+        }
+    }
+    return false;
 }
 
 void AppendUnifiedLog(const std::filesystem::path& logsDir, const char* tag, const char* level, const std::string& msg) {
@@ -634,12 +1094,194 @@ bool LaunchAndMonitor(bool silentMode, std::wstring& outMsg) {
     return PollStartupHealth(outMsg);
 }
 
-constexpr UINT kMsgLaunchDone = WM_APP + 1u;
+constexpr UINT kMsgLaunchDone       = WM_APP + 1u;
+constexpr UINT kMsgUpdateCheckDone  = WM_APP + 2u;
+constexpr UINT kMsgUpdateProgress   = WM_APP + 3u;
+constexpr UINT kMsgUpdateApplyDone  = WM_APP + 4u;
 
 struct LaunchWorkerResult {
     bool         ok = false;
     std::wstring status;
 };
+
+struct UpdateCheckWorkerParam {
+    HWND hwnd   = nullptr;
+    bool manual = false;
+};
+
+struct UpdateCheckWorkerResult {
+    bool              ok     = false;
+    bool              manual = false;
+    GithubReleaseInfo rel;
+    std::wstring      err;
+};
+
+struct UpdateApplyWorkerResult {
+    bool                  ok = false;
+    std::wstring          status;
+    std::filesystem::path helperScript;
+};
+
+DWORD WINAPI UpdateCheckWorkerThread(LPVOID param) {
+    std::unique_ptr<UpdateCheckWorkerParam> p(static_cast<UpdateCheckWorkerParam*>(param));
+    auto* res = new UpdateCheckWorkerResult();
+    res->manual = p->manual;
+
+    const std::string apiUrl = "https://api.github.com/repos/" + g_State.updateRepo + "/releases/latest";
+    std::string body;
+    std::wstring err;
+    if (WinHttpFetchGithub(apiUrl, L"application/vnd.github+json", 6000u, &body, nullptr,
+                           2u * 1024u * 1024u, nullptr, 0u, err)) {
+        if (ParseGithubReleaseJson(body, res->rel)) {
+            res->ok = true;
+        } else {
+            res->err = L"Failed to parse GitHub release metadata.";
+        }
+    } else {
+        res->err = err;
+    }
+
+    if (p->hwnd != nullptr && IsWindow(p->hwnd)) {
+        PostMessageW(p->hwnd, kMsgUpdateCheckDone, 0, reinterpret_cast<LPARAM>(res));
+    } else {
+        delete res;
+    }
+    return 0u;
+}
+
+DWORD WINAPI UpdateApplyWorkerThread(LPVOID param) {
+    HWND hwnd = static_cast<HWND>(param);
+    auto* res = new UpdateApplyWorkerResult();
+
+    const GithubReleaseInfo rel = g_State.latestRelease;
+    std::error_code ec;
+    const auto stagingDir = g_State.rootDir / L"_update_staging";
+    const auto zipFile    = stagingDir / L"update.zip";
+    const auto extractDir = stagingDir / L"extracted";
+    std::filesystem::remove_all(stagingDir, ec);
+    std::filesystem::create_directories(extractDir, ec);
+
+    if (IsProcessRunningByName(L"Minecraft.Windows.exe")) {
+        res->status = L"Close Minecraft Bedrock before installing the update.";
+        PostMessageW(hwnd, kMsgUpdateApplyDone, 0, reinterpret_cast<LPARAM>(res));
+        return 0u;
+    }
+    if (rel.zipUrl.empty()) {
+        res->status = L"Release " + Utf8ToWide(rel.tagName) + L" has no ZIP asset attached.";
+        PostMessageW(hwnd, kMsgUpdateApplyDone, 0, reinterpret_cast<LPARAM>(res));
+        return 0u;
+    }
+
+    // 1. Download ZIP asset via WinHTTP (strict GitHub HTTPS host allowlist)
+    std::wstring dlErr;
+    if (!WinHttpFetchGithub(rel.zipUrl, L"application/octet-stream", 15000u, nullptr, &zipFile,
+                            512u * 1024u * 1024u, hwnd, kMsgUpdateProgress, dlErr)) {
+        res->status = dlErr.empty() ? L"Update download failed." : dlErr;
+        std::filesystem::remove_all(stagingDir, ec);
+        PostMessageW(hwnd, kMsgUpdateApplyDone, 0, reinterpret_cast<LPARAM>(res));
+        return 0u;
+    }
+
+    // 2. Verify SHA-256 against SHA256SUMS.txt if published alongside the release
+    if (!rel.sumsUrl.empty()) {
+        std::string sumsTxt;
+        std::wstring sumsErr;
+        if (WinHttpFetchGithub(rel.sumsUrl, L"text/plain", 10000u, &sumsTxt, nullptr,
+                               512u * 1024u, nullptr, 0u, sumsErr)) {
+            std::string expectedHex;
+            if (ExtractExpectedSha256(sumsTxt, rel.zipName, expectedHex)) {
+                std::string actualHex;
+                if (!ComputeFileSha256Hex(zipFile, actualHex) || actualHex != expectedHex) {
+                    res->status = L"Update aborted: SHA-256 checksum verification failed!";
+                    std::filesystem::remove_all(stagingDir, ec);
+                    PostMessageW(hwnd, kMsgUpdateApplyDone, 0, reinterpret_cast<LPARAM>(res));
+                    return 0u;
+                }
+            }
+        }
+    }
+
+    // 3. Extract ZIP cleanly via PowerShell Expand-Archive (env vars prevent command injection)
+    SetEnvironmentVariableW(L"BI_UPD_ZIP", zipFile.c_str());
+    SetEnvironmentVariableW(L"BI_UPD_DST", extractDir.c_str());
+    std::wstring psCmd = L"powershell.exe -NoProfile -ExecutionPolicy Bypass -Command \"Expand-Archive -LiteralPath $env:BI_UPD_ZIP -DestinationPath $env:BI_UPD_DST -Force\"";
+    STARTUPINFOW si{}; si.cb = sizeof(si); PROCESS_INFORMATION pi{};
+    bool extractOk = false;
+    if (CreateProcessW(nullptr, psCmd.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, stagingDir.c_str(), &si, &pi)) {
+        const DWORD wr = WaitForSingleObject(pi.hProcess, 60000u);
+        DWORD exitCode = 1u;
+        if (wr == WAIT_OBJECT_0) GetExitCodeProcess(pi.hProcess, &exitCode);
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+        extractOk = (wr == WAIT_OBJECT_0 && exitCode == 0u);
+    }
+    if (!extractOk) {
+        res->status = L"Failed to extract update ZIP archive.";
+        std::filesystem::remove_all(stagingDir, ec);
+        PostMessageW(hwnd, kMsgUpdateApplyDone, 0, reinterpret_cast<LPARAM>(res));
+        return 0u;
+    }
+
+    // Resolve payload root (flat archive or single top-level directory)
+    std::filesystem::path payloadRoot = extractDir;
+    if (!std::filesystem::is_regular_file(payloadRoot / L"BedrockLauncher.exe", ec)) {
+        for (const auto& entry : std::filesystem::directory_iterator(extractDir, ec)) {
+            if (entry.is_directory(ec) && std::filesystem::is_regular_file(entry.path() / L"BedrockLauncher.exe", ec)) {
+                payloadRoot = entry.path();
+                break;
+            }
+        }
+    }
+    if (!std::filesystem::is_regular_file(payloadRoot / L"BedrockLauncher.exe", ec) ||
+        !std::filesystem::is_regular_file(payloadRoot / L"BedrockInjector.exe", ec)) {
+        res->status = L"Invalid update package: missing BedrockLauncher.exe / BedrockInjector.exe.";
+        std::filesystem::remove_all(stagingDir, ec);
+        PostMessageW(hwnd, kMsgUpdateApplyDone, 0, reinterpret_cast<LPARAM>(res));
+        return 0u;
+    }
+
+    // Write version.txt inside payload if not already packaged
+    if (!std::filesystem::is_regular_file(payloadRoot / L"version.txt", ec)) {
+        WriteUtf8File(payloadRoot / L"version.txt", rel.cleanVer + "\n");
+    }
+
+    // 4. Generate self-cleaning atomic swap script that waits for this PID to exit, preserves user logs/cache/manifest,
+    //    copies updated binaries, unblocks MOTW, cleans _update_staging, and relaunches BedrockLauncher.exe!
+    const auto helperPath = stagingDir / L"apply_update.cmd";
+    const DWORD selfPid   = GetCurrentProcessId();
+    std::ostringstream bat;
+    bat << "@echo off\r\n"
+        << "setlocal EnableExtensions\r\n"
+        << "set \"SRC=" << payloadRoot.string() << "\"\r\n"
+        << "set \"DST=" << g_State.rootDir.string() << "\"\r\n"
+        << "set \"STG=" << stagingDir.string() << "\"\r\n"
+        << ":waitloop\r\n"
+        << "tasklist /FI \"PID eq " << selfPid << "\" 2>nul | find \"" << selfPid << "\" >nul\r\n"
+        << "if not errorlevel 1 (\r\n"
+        << "  ping -n 2 127.0.0.1 >nul\r\n"
+        << "  goto waitloop\r\n"
+        << ")\r\n"
+        << "robocopy \"%SRC%\" \"%DST%\" /E /R:4 /W:1 /XD logs lod_cache _update_staging /XF bedrock_mods.json >nul\r\n"
+        << "if not exist \"%DST%\\bedrock_mods.json\" if exist \"%SRC%\\bedrock_mods.json\" copy /Y \"%SRC%\\bedrock_mods.json\" \"%DST%\\bedrock_mods.json\" >nul\r\n"
+        << "powershell -NoProfile -ExecutionPolicy Bypass -Command \"Get-ChildItem -LiteralPath $env:DST -Recurse -File | Unblock-File -ErrorAction SilentlyContinue\" >nul 2>&1\r\n"
+        << "start \"\" \"%DST%\\BedrockLauncher.exe\"\r\n"
+        << "ping -n 2 127.0.0.1 >nul\r\n"
+        << "rmdir /S /Q \"%STG%\" >nul 2>&1\r\n"
+        << "exit /b 0\r\n";
+
+    if (!WriteUtf8File(helperPath, bat.str())) {
+        res->status = L"Failed to write update helper script.";
+        std::filesystem::remove_all(stagingDir, ec);
+        PostMessageW(hwnd, kMsgUpdateApplyDone, 0, reinterpret_cast<LPARAM>(res));
+        return 0u;
+    }
+
+    res->ok           = true;
+    res->helperScript = helperPath;
+    res->status       = L"Installing update " + Utf8ToWide(rel.tagName) + L" and restarting launcher...";
+    PostMessageW(hwnd, kMsgUpdateApplyDone, 0, reinterpret_cast<LPARAM>(res));
+    return 0u;
+}
 
 DWORD WINAPI LaunchWorkerThread(LPVOID param) {
     HWND hwnd = static_cast<HWND>(param);
@@ -658,6 +1300,20 @@ void RefreshUiControls() {
     CheckDlgButton(g_State.hwnd, kIdChkVibrantPt,  g_State.enableVibrantPt  ? BST_CHECKED : BST_UNCHECKED);
     CheckDlgButton(g_State.hwnd, kIdChkBedrockLod, g_State.enableBedrockLod ? BST_CHECKED : BST_UNCHECKED);
     CheckDlgButton(g_State.hwnd, kIdChkLodShadows, g_State.lodDistantShadows ? BST_CHECKED : BST_UNCHECKED);
+
+    const std::wstring titleText = L"BedrockLauncher v" + Utf8ToWide(g_State.installedVersion) + L"  |  VibrantPT + LOD";
+    SetDlgItemTextW(g_State.hwnd, kIdLblTitle, titleText.c_str());
+
+    HWND updBtn = GetDlgItem(g_State.hwnd, kIdBtnUpdate);
+    if (updBtn != nullptr) {
+        if (g_State.latestRelease.hasUpdate) {
+            const std::wstring lbl = L"Update to " + Utf8ToWide(g_State.latestRelease.tagName);
+            SetWindowTextW(updBtn, lbl.c_str());
+        } else {
+            SetWindowTextW(updBtn, L"Check Updates");
+        }
+        EnableWindow(updBtn, g_State.updateBusy ? FALSE : TRUE);
+    }
 
     SetDlgItemTextW(g_State.hwnd, kIdLblPeStatus, g_State.peStatusText.c_str());
     SetDlgItemTextW(g_State.hwnd, kIdLblAclStatus,
@@ -706,7 +1362,8 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return c;
         };
 
-        addCtrl(L"STATIC", L"BedrockLauncher  |  VibrantPT + BedrockLOD", 0, 18, 12, 480, 26, 0, g_State.fontTitle);
+        addCtrl(L"STATIC", L"BedrockLauncher  |  VibrantPT + LOD", 0, 18, 12, 344, 26, kIdLblTitle, g_State.fontTitle);
+        addCtrl(L"BUTTON", L"Check Updates", BS_PUSHBUTTON, 368, 12, 130, 26, kIdBtnUpdate, g_State.fontUi);
         addCtrl(L"STATIC", L"", 0, 18, 44, 480, 20, kIdLblPeStatus, g_State.fontUi);
         addCtrl(L"STATIC", L"", 0, 18, 68, 354, 20, kIdLblAclStatus, g_State.fontUi);
         addCtrl(L"BUTTON", L"Fix Permissions", BS_PUSHBUTTON, 378, 64, 120, 24, kIdBtnFixAcl, g_State.fontUi);
@@ -737,6 +1394,12 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         addCtrl(L"STATIC", L"Ready.", 0, 18, 400, 480, 22, kIdLblStatus, g_State.fontUi);
 
         RefreshUiControls();
+        // Non-blocking background GitHub Release check on startup
+        if (auto* p = new UpdateCheckWorkerParam{ hwnd, false }) {
+            HANDLE hChk = CreateThread(nullptr, 0u, &UpdateCheckWorkerThread, p, 0u, nullptr);
+            if (hChk != nullptr) CloseHandle(hChk);
+            else delete p;
+        }
         return 0;
     }
     case WM_COMMAND: {
@@ -802,6 +1465,43 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 const std::wstring params = L"/K \"\"" + seederExe.wstring() + L"\" --list --out \"" + g_State.lodCacheDir.wstring() + L"\"\"";
                 ShellExecuteW(hwnd, L"open", L"cmd.exe", params.c_str(), g_State.lodDir.c_str(), SW_SHOWNORMAL);
             }
+        } else if (id == kIdBtnUpdate) {
+            if (g_State.updateBusy) return 0;
+            if (g_State.latestRelease.hasUpdate) {
+                const std::wstring prompt =
+                    L"Download and install BedrockInjector Suite " + Utf8ToWide(g_State.latestRelease.tagName) +
+                    L" from GitHub?\n\nInstalled: v" + Utf8ToWide(g_State.installedVersion) +
+                    L"\nYour logs, LOD cache, and mod toggles will be preserved.";
+                if (MessageBoxW(hwnd, prompt.c_str(), L"BedrockLauncher — Update Available", MB_YESNO | MB_ICONQUESTION) == IDYES) {
+                    g_State.updateBusy = true;
+                    EnableWindow(GetDlgItem(hwnd, kIdBtnLaunch), FALSE);
+                    EnableWindow(GetDlgItem(hwnd, kIdBtnUpdate), FALSE);
+                    SetDlgItemTextW(hwnd, kIdLblStatus, (L"Downloading " + Utf8ToWide(g_State.latestRelease.tagName) + L" from GitHub...").c_str());
+                    HANDLE hUpd = CreateThread(nullptr, 0u, &UpdateApplyWorkerThread, hwnd, 0u, nullptr);
+                    if (hUpd != nullptr) {
+                        CloseHandle(hUpd);
+                    } else {
+                        g_State.updateBusy = false;
+                        EnableWindow(GetDlgItem(hwnd, kIdBtnLaunch), TRUE);
+                        EnableWindow(GetDlgItem(hwnd, kIdBtnUpdate), TRUE);
+                        SetDlgItemTextW(hwnd, kIdLblStatus, L"Failed to start update download thread.");
+                    }
+                }
+            } else {
+                g_State.updateBusy = true;
+                EnableWindow(GetDlgItem(hwnd, kIdBtnUpdate), FALSE);
+                SetDlgItemTextW(hwnd, kIdLblStatus, L"Checking GitHub Releases for updates...");
+                auto* p = new UpdateCheckWorkerParam{ hwnd, true };
+                HANDLE hChk = CreateThread(nullptr, 0u, &UpdateCheckWorkerThread, p, 0u, nullptr);
+                if (hChk != nullptr) {
+                    CloseHandle(hChk);
+                } else {
+                    delete p;
+                    g_State.updateBusy = false;
+                    EnableWindow(GetDlgItem(hwnd, kIdBtnUpdate), TRUE);
+                    SetDlgItemTextW(hwnd, kIdLblStatus, L"Failed to start update check thread.");
+                }
+            }
         } else if (id == kIdBtnLaunch) {
             // S-09: Run launch & health wait on a background worker thread so the Win32 UI stays responsive
             EnableWindow(GetDlgItem(hwnd, kIdBtnLaunch), FALSE);
@@ -815,6 +1515,66 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 EnableWindow(GetDlgItem(hwnd, kIdBtnFixAcl), TRUE);
                 SetDlgItemTextW(hwnd, kIdLblStatus, L"Failed to start launch worker thread.");
             }
+        }
+        return 0;
+    }
+    case kMsgUpdateCheckDone: {
+        std::unique_ptr<UpdateCheckWorkerResult> res(reinterpret_cast<UpdateCheckWorkerResult*>(lp));
+        g_State.updateBusy = false;
+        if (res && res->ok) {
+            g_State.latestRelease = res->rel;
+            RefreshUiControls();
+            if (res->rel.hasUpdate) {
+                const std::wstring msg = L"Update available: " + Utf8ToWide(res->rel.tagName) +
+                                         L" (installed v" + Utf8ToWide(g_State.installedVersion) + L"). Click Update to install.";
+                SetDlgItemTextW(hwnd, kIdLblStatus, msg.c_str());
+                AppendUnifiedLog(g_State.logsDir, "LAUNCHER", "INFO",
+                                 "GitHub update available: " + res->rel.tagName + " (installed v" + g_State.installedVersion + ")");
+            } else if (res->manual) {
+                const std::wstring msg = L"Up to date (v" + Utf8ToWide(g_State.installedVersion) +
+                                         L", latest GitHub release: " + Utf8ToWide(res->rel.tagName) + L").";
+                SetDlgItemTextW(hwnd, kIdLblStatus, msg.c_str());
+            }
+        } else {
+            RefreshUiControls();
+            if (res && res->manual) {
+                SetDlgItemTextW(hwnd, kIdLblStatus, res->err.empty() ? L"Update check failed." : res->err.c_str());
+            }
+        }
+        return 0;
+    }
+    case kMsgUpdateProgress: {
+        const uint32_t doneMb = static_cast<uint32_t>(wp);
+        const uint32_t totMb  = static_cast<uint32_t>(lp);
+        std::wstring msg = L"Downloading " + Utf8ToWide(g_State.latestRelease.tagName) + L": " + std::to_wstring(doneMb) + L" MB";
+        if (totMb > 0u) msg += L" / " + std::to_wstring(totMb) + L" MB";
+        msg += L"...";
+        SetDlgItemTextW(hwnd, kIdLblStatus, msg.c_str());
+        return 0;
+    }
+    case kMsgUpdateApplyDone: {
+        std::unique_ptr<UpdateApplyWorkerResult> res(reinterpret_cast<UpdateApplyWorkerResult*>(lp));
+        g_State.updateBusy = false;
+        if (res && res->ok && !res->helperScript.empty()) {
+            SetDlgItemTextW(hwnd, kIdLblStatus, res->status.c_str());
+            std::wstring cmd = L"cmd.exe /C \"\"" + res->helperScript.wstring() + L"\"\"";
+            STARTUPINFOW si{}; si.cb = sizeof(si); PROCESS_INFORMATION pi{};
+            if (CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW | DETACHED_PROCESS,
+                               nullptr, g_State.rootDir.c_str(), &si, &pi)) {
+                CloseHandle(pi.hThread);
+                CloseHandle(pi.hProcess);
+                PostQuitMessage(0);
+                return 0;
+            }
+            EnableWindow(GetDlgItem(hwnd, kIdBtnLaunch), TRUE);
+            EnableWindow(GetDlgItem(hwnd, kIdBtnUpdate), TRUE);
+            MessageBoxW(hwnd, L"Failed to launch update helper script.", L"BedrockLauncher — Update", MB_OK | MB_ICONERROR);
+        } else {
+            EnableWindow(GetDlgItem(hwnd, kIdBtnLaunch), TRUE);
+            EnableWindow(GetDlgItem(hwnd, kIdBtnUpdate), TRUE);
+            const std::wstring errMsg = (res && !res->status.empty()) ? res->status : L"Update failed.";
+            SetDlgItemTextW(hwnd, kIdLblStatus, errMsg.c_str());
+            MessageBoxW(hwnd, errMsg.c_str(), L"BedrockLauncher — Update", MB_OK | MB_ICONWARNING);
         }
         return 0;
     }

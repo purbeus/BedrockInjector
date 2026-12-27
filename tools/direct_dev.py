@@ -39,7 +39,7 @@ ALLOWED_SYS_DLLS = {
     "kernel32.dll", "user32.dll", "gdi32.dll", "advapi32.dll", "shell32.dll", "ole32.dll",
     "imm32.dll", "d3d12.dll", "dxgi.dll", "d3dcompiler_47.dll", "ntdll.dll", "shlwapi.dll",
     "comdlg32.dll", "comctl32.dll", "ws2_32.dll", "bcrypt.dll", "version.dll", "dwmapi.dll",
-    "windowscodecs.dll",
+    "windowscodecs.dll", "winhttp.dll",
 }
 FORBIDDEN_GIT_EXTS = (".dll", ".pdb", ".exe", ".log", ".csv", ".sqlite", ".sqlite-wal", ".sqlite-shm", ".lnk")
 

@@ -26,7 +26,7 @@ target("BedrockLauncher")
     add_cxxflags("/EHa", "/utf-8", "-W4", "-Wno-unused-parameter", "-Wno-missing-field-initializers", {force = true})
     add_defines("UNICODE", "_UNICODE", "NOMINMAX", "WIN32_LEAN_AND_MEAN")
     add_ldflags("/SUBSYSTEM:WINDOWS", {force = true})
-    add_syslinks("user32", "gdi32", "comctl32", "shell32", "ole32", "advapi32", "shlwapi")
+    add_syslinks("user32", "gdi32", "comctl32", "shell32", "ole32", "advapi32", "shlwapi", "winhttp", "bcrypt")
 
 -- Priority-5 in-process shared host runtime (BedrockHostApiV1/V2 + verified all-dim WorldGenerator/LevelData + BlockVisualRegistry)
 target("BedrockInjectorDll")

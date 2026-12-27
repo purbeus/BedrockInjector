@@ -355,6 +355,11 @@ def main() -> int:
             zf.writestr("README_INSTALL.txt", readme_bytes)
             arc_entries.append(("README_INSTALL.txt", hashlib.sha256(readme_bytes).hexdigest().upper()))
 
+            ver_str = tag.lstrip("vV") or tag
+            ver_bytes = (ver_str + "\n").encode("utf-8")
+            zf.writestr("version.txt", ver_bytes)
+            arc_entries.append(("version.txt", hashlib.sha256(ver_bytes).hexdigest().upper()))
+
             # Ensure empty logs/ & lod_cache/ placeholders are cleanly structured (no .sqlite/.log leaked)
             empty_sha = hashlib.sha256(b"").hexdigest().upper()
             for keep_arc in ("logs/.keep", "lod_cache/.keep"):
