@@ -722,16 +722,31 @@ void BlockVisualRegistry::RebuildSync(const std::filesystem::path& worldDir) noe
 
     if (didInitCom) ::CoUninitialize();
 
-    // 5. Build biome visual table backed by active pack grass.png & foliage.png colormaps!
+    // 5. Build biome visual table backed by active pack grass.png & foliage.png colormaps
+    //    (with analytical Mojang (temp, downfall) triangle fallback so missing colormaps NEVER flatten all biomes to Plains green!)
+    auto evalAnalyticalBiomeRgb = [](float temp, float downfall, bool isFoliage) noexcept -> uint32_t {
+        const float t = std::clamp(temp, 0.0f, 1.0f);
+        const float d = std::clamp(downfall, 0.0f, 1.0f) * t;
+        // Barycentric triangle: cold-dry (t=0,d=0), hot-dry (t=1,d=0), hot-wet (t=1,d=1)
+        const float wCold = 1.0f - t;
+        const float wDry  = t - d;
+        const float wWet  = d;
+        const float r = isFoliage ? (96.0f * wCold + 174.0f * wDry + 48.0f * wWet) : (128.0f * wCold + 191.0f * wDry + 89.0f * wWet);
+        const float g = isFoliage ? (161.0f * wCold + 164.0f * wDry + 187.0f * wWet) : (180.0f * wCold + 183.0f * wDry + 201.0f * wWet);
+        const float b = isFoliage ? (123.0f * wCold + 42.0f * wDry + 11.0f * wWet) : (151.0f * wCold + 85.0f * wDry + 60.0f * wWet);
+        return (static_cast<uint32_t>(std::clamp(static_cast<int>(std::lround(r)), 0, 255)) << 16u) |
+               (static_cast<uint32_t>(std::clamp(static_cast<int>(std::lround(g)), 0, 255)) << 8u) |
+                static_cast<uint32_t>(std::clamp(static_cast<int>(std::lround(b)), 0, 255));
+    };
     for (const auto& b : kBedrockBiomes) {
         BedrockHostBiomeVisualV2 bv{};
         bv.biomeId      = b.id;
         bv.flags        = b.flags;
         bv.waterRgb24   = b.waterRgb;
         bv.grassRgb24   = (b.fixedGrass != 0u) ? b.fixedGrass
-                          : (snap->hasGrassColormap ? SampleColormapRgb(grassCm, b.temp, b.downfall) : 0x91BD59u);
+                          : (snap->hasGrassColormap ? SampleColormapRgb(grassCm, b.temp, b.downfall) : evalAnalyticalBiomeRgb(b.temp, b.downfall, false));
         bv.foliageRgb24 = (b.fixedFoliage != 0u) ? b.fixedFoliage
-                          : (snap->hasFoliageColormap ? SampleColormapRgb(foliageCm, b.temp, b.downfall) : 0x77AB2Fu);
+                          : (snap->hasFoliageColormap ? SampleColormapRgb(foliageCm, b.temp, b.downfall) : evalAnalyticalBiomeRgb(b.temp, b.downfall, true));
         std::snprintf(bv.name, sizeof(bv.name), "%s", b.name);
         snap->biomeById[b.id] = bv;
     }
