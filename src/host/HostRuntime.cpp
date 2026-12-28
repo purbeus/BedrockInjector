@@ -23,6 +23,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <memory>
 #include <mutex>
 #include <sstream>
 #include <string>
@@ -58,8 +59,15 @@ struct HostOffsets {
     uintptr_t rvaAirBlockTypeGlobal = 0u;
 
     uint32_t dimLevel = 192u;
+    uint32_t dimChunkSource = 472u;
     uint32_t dimWorldGenerator = 480u;
     uint32_t dimGetDimIdVidx = 3u;
+    uint32_t csGetExistingChunkVidx = 3u;
+    uint32_t lcMin = 96u;
+    uint32_t lcMax = 108u;
+    uint32_t lcSubChunks = 552u;
+    uint32_t lcSubChunkSize = 104u;
+    uint32_t scBlocksReadPtr = 48u;
     uint32_t levelGetSeed32Vidx = 135u;
     uint32_t levelGetSeed64Vidx = 136u;
     uint32_t levelGetLevelDataVidx = 174u;
@@ -126,6 +134,12 @@ std::atomic<int32_t>  g_ActiveDimId{ -1 };
 std::atomic<bool>     g_WorldActive{ false };
 std::atomic<uint64_t> g_WorldEpoch{ 1ull };
 std::atomic<bool>     g_Initialized{ false };
+
+// Authoritative live client Dimension::mChunkSource pointer (captured synchronously in NotifyActiveDimension, cleared on WorldReset)
+SRWLOCK               g_ChunkSrcLock = SRWLOCK_INIT;
+void*                 g_ActiveDimChunkSource = nullptr;
+int32_t               g_ActiveChunkSrcDimId  = -1;
+std::atomic<uint64_t> g_LoggedChunkSrcEpoch{ 0ull };
 
 // Pure POD cached world metadata (ONLY written synchronously on server/main threads while ILevel* is live!)
 std::mutex             g_MetaCacheMutex;
@@ -448,8 +462,15 @@ bool LoadHostOffsets() {
     ParseHexField(blk, "BedrockBlockTypes::mAir", g_Off.rvaAirBlockTypeGlobal);
 
     ParseU32Field(blk, "dimLevel", g_Off.dimLevel);
+    ParseU32Field(blk, "dimChunkSource", g_Off.dimChunkSource);
     ParseU32Field(blk, "dimWorldGenerator", g_Off.dimWorldGenerator);
     ParseU32Field(blk, "dimGetDimIdVidx", g_Off.dimGetDimIdVidx);
+    ParseU32Field(blk, "csGetExistingChunkVidx", g_Off.csGetExistingChunkVidx);
+    ParseU32Field(blk, "lcMin", g_Off.lcMin);
+    ParseU32Field(blk, "lcMax", g_Off.lcMax);
+    ParseU32Field(blk, "lcSubChunks", g_Off.lcSubChunks);
+    ParseU32Field(blk, "lcSubChunkSize", g_Off.lcSubChunkSize);
+    ParseU32Field(blk, "scBlocksReadPtr", g_Off.scBlocksReadPtr);
     ParseU32Field(blk, "levelGetSeed32Vidx", g_Off.levelGetSeed32Vidx);
     ParseU32Field(blk, "levelGetSeed64Vidx", g_Off.levelGetSeed64Vidx);
     ParseU32Field(blk, "levelGetLevelDataVidx", g_Off.levelGetLevelDataVidx);
@@ -1503,9 +1524,53 @@ int32_t Api_SampleTerrainGrid(
     return (validCount > 0u) ? 1 : 0;
 }
 
-void Api_NotifyActiveDimension(void* /*dimPtr*/, void* levelPtr, int32_t dimId) {
+void* TryExtractChunkSourceFromDimSafe(void* dimPtr) noexcept {
+    if (dimPtr == nullptr || !IsReadableUserMemory(dimPtr, g_Off.dimChunkSource + 8u, 7u)) return nullptr;
+    __try {
+        ++g_HostSehProbeDepth;
+        void* cs = *reinterpret_cast<void* const*>(static_cast<const uint8_t*>(dimPtr) + g_Off.dimChunkSource);
+        void* validated = nullptr;
+        if (IsReadableUserMemory(cs, 16u, 7u)) {
+            void* const* vtbl = *reinterpret_cast<void* const* const*>(cs);
+            const uintptr_t vtAddr = reinterpret_cast<uintptr_t>(vtbl);
+            if (vtbl != nullptr && (vtAddr & 7u) == 0u &&
+                (g_Off.moduleBase == 0u || (vtAddr >= g_Off.moduleBase && (vtAddr - g_Off.moduleBase) < 0x20000000ull)) &&
+                IsReadableUserMemory(vtbl, static_cast<size_t>(g_Off.csGetExistingChunkVidx + 1u) * 8u, 7u) &&
+                vtbl[g_Off.csGetExistingChunkVidx] != nullptr) {
+                validated = cs;
+            }
+        }
+        --g_HostSehProbeDepth;
+        return validated;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        --g_HostSehProbeDepth;
+        return nullptr;
+    }
+}
+
+void Api_NotifyActiveDimension(void* dimPtr, void* levelPtr, int32_t dimId) {
     const int32_t prevDim = g_ActiveDimId.exchange(dimId, std::memory_order_acq_rel);
     const bool wasActive  = g_WorldActive.exchange(true, std::memory_order_acq_rel);
+
+    // Capture authoritative live client Dimension::mChunkSource synchronously while dimPtr is live on the game thread
+    if (void* cs = TryExtractChunkSourceFromDimSafe(dimPtr); cs != nullptr) {
+        bool changed = false;
+        ::AcquireSRWLockExclusive(&g_ChunkSrcLock);
+        if (g_ActiveDimChunkSource != cs || g_ActiveChunkSrcDimId != dimId) {
+            g_ActiveDimChunkSource = cs;
+            g_ActiveChunkSrcDimId  = dimId;
+            changed = true;
+        }
+        ::ReleaseSRWLockExclusive(&g_ChunkSrcLock);
+        if (changed) {
+            HostLogFmt("INFO", "[HostChunk] Captured live Dimension::mChunkSource=%p (dim=%d)", cs, dimId);
+        }
+    } else if (prevDim != -1 && prevDim != dimId) {
+        ::AcquireSRWLockExclusive(&g_ChunkSrcLock);
+        g_ActiveDimChunkSource = nullptr;
+        g_ActiveChunkSrcDimId  = -1;
+        ::ReleaseSRWLockExclusive(&g_ChunkSrcLock);
+    }
 
     bool needExtract = (!wasActive || (prevDim != -1 && prevDim != dimId));
     {
@@ -1541,6 +1606,11 @@ void Api_NotifyActiveDimension(void* /*dimPtr*/, void* levelPtr, int32_t dimId) 
 }
 
 void Api_NotifyWorldReset(int32_t newDimId) {
+    ::AcquireSRWLockExclusive(&g_ChunkSrcLock);
+    g_ActiveDimChunkSource = nullptr;
+    g_ActiveChunkSrcDimId  = -1;
+    ::ReleaseSRWLockExclusive(&g_ChunkSrcLock);
+
     g_ActiveDimId.store(newDimId, std::memory_order_release);
     if (newDimId < 0) {
         g_WorldActive.store(false, std::memory_order_release);
@@ -2610,6 +2680,133 @@ void Api_NotifyActiveWorldPath(const wchar_t* worldDirPath) {
     BlockVisualRegistry::Instance().NotifyActiveWorldPath(worldDirPath);
 }
 
+using FnHostGetExistingChunk = void(__fastcall*)(void* chunkSource, std::shared_ptr<void>* outChunk, const int32_t chunkPos[2]);
+
+bool TryCallGetExistingChunkHostRaw(
+    void*                  chunkSrc,
+    FnHostGetExistingChunk fnGetChunk,
+    std::shared_ptr<void>* outPtr,
+    int32_t                cx,
+    int32_t                cz
+) noexcept {
+    if (chunkSrc == nullptr || fnGetChunk == nullptr || outPtr == nullptr) return false;
+    __try {
+        ++g_HostSehProbeDepth;
+        const int32_t cp[2]{ cx, cz };
+        fnGetChunk(chunkSrc, outPtr, cp);
+        --g_HostSehProbeDepth;
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        --g_HostSehProbeDepth;
+        return false;
+    }
+}
+
+uint32_t ReadLevelChunkPopulatedSubchunksSafe(const void* lcPtr) noexcept {
+    if (lcPtr == nullptr) return 0u;
+    uint32_t bits = 0u;
+    __try {
+        ++g_HostSehProbeDepth;
+        const auto* lc = static_cast<const uint8_t*>(lcPtr);
+        const int32_t minY = *reinterpret_cast<const int32_t*>(lc + g_Off.lcMin + 4u);
+        const int32_t maxY = *reinterpret_cast<const int32_t*>(lc + g_Off.lcMax + 4u);
+        if (minY >= -128 && maxY <= 512 && maxY > minY) {
+            const auto* begin = *reinterpret_cast<const uint8_t* const*>(lc + g_Off.lcSubChunks);
+            const auto* end   = *reinterpret_cast<const uint8_t* const*>(lc + g_Off.lcSubChunks + 8u);
+            if (begin != nullptr && end > begin && g_Off.lcSubChunkSize >= 64u && g_Off.lcSubChunkSize <= 512u) {
+                const size_t count = static_cast<size_t>(end - begin) / g_Off.lcSubChunkSize;
+                for (size_t i = 0u; i < count && i < 32u; ++i) {
+                    const int32_t worldY = minY + static_cast<int32_t>(i) * 16;
+                    const int32_t bitIdx = (worldY >> 4) + 4;
+                    if (bitIdx < 0 || bitIdx >= 24) continue;
+                    const auto* sc = begin + i * g_Off.lcSubChunkSize;
+                    const void* layer0 = *reinterpret_cast<const void* const*>(sc + g_Off.scBlocksReadPtr);
+                    const void* layer1 = *reinterpret_cast<const void* const*>(sc + g_Off.scBlocksReadPtr + 8u);
+                    if (layer0 != nullptr || layer1 != nullptr) {
+                        bits |= (1u << static_cast<uint32_t>(bitIdx));
+                    }
+                }
+            }
+        }
+        --g_HostSehProbeDepth;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        --g_HostSehProbeDepth;
+    }
+    return bits;
+}
+
+FnHostGetExistingChunk ResolveGetExistingChunkFnSafe(void* cs) noexcept {
+    if (cs == nullptr || !IsReadableUserMemory(cs, 16u, 7u)) return nullptr;
+    FnHostGetExistingChunk fnGetChunk = nullptr;
+    __try {
+        ++g_HostSehProbeDepth;
+        void* const* vtbl = *reinterpret_cast<void* const* const*>(cs);
+        if (vtbl != nullptr && IsReadableUserMemory(vtbl, static_cast<size_t>(g_Off.csGetExistingChunkVidx + 1u) * 8u, 7u)) {
+            fnGetChunk = reinterpret_cast<FnHostGetExistingChunk>(vtbl[g_Off.csGetExistingChunkVidx]);
+        }
+        --g_HostSehProbeDepth;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        --g_HostSehProbeDepth;
+        fnGetChunk = nullptr;
+    }
+    return fnGetChunk;
+}
+
+int32_t Api_QueryLoadedChunkGridV2(
+    int32_t   dimId,
+    int32_t   originChunkX,
+    int32_t   originChunkZ,
+    uint32_t  gridDim,
+    int32_t   centerChunkX,
+    int32_t   centerChunkZ,
+    uint32_t  scanRadiusChunks,
+    uint32_t* outLoadedMask
+) {
+    if (outLoadedMask == nullptr || gridDim == 0u || gridDim > 128u) return -1;
+    std::memset(outLoadedMask, 0, static_cast<size_t>(gridDim) * static_cast<size_t>(gridDim) * sizeof(uint32_t));
+    if (!g_WorldActive.load(std::memory_order_acquire)) return -1;
+
+    ::AcquireSRWLockShared(&g_ChunkSrcLock);
+    void* const cs = (g_ActiveChunkSrcDimId == dimId) ? g_ActiveDimChunkSource : nullptr;
+    FnHostGetExistingChunk fnGetChunk = ResolveGetExistingChunkFnSafe(cs);
+    if (fnGetChunk == nullptr) {
+        ::ReleaseSRWLockShared(&g_ChunkSrcLock);
+        return -1;
+    }
+
+    const int32_t rad = static_cast<int32_t>(std::clamp<uint32_t>(scanRadiusChunks, 4u, 64u));
+    const int32_t xMin = std::max(originChunkX, centerChunkX - rad);
+    const int32_t xMax = std::min(originChunkX + static_cast<int32_t>(gridDim) - 1, centerChunkX + rad);
+    const int32_t zMin = std::max(originChunkZ, centerChunkZ - rad);
+    const int32_t zMax = std::min(originChunkZ + static_cast<int32_t>(gridDim) - 1, centerChunkZ + rad);
+
+    int32_t loadedCount = 0;
+    for (int32_t cz = zMin; cz <= zMax; ++cz) {
+        const size_t rowBase = static_cast<size_t>(cz - originChunkZ) * static_cast<size_t>(gridDim);
+        for (int32_t cx = xMin; cx <= xMax; ++cx) {
+            std::shared_ptr<void> lc;
+            if (!TryCallGetExistingChunkHostRaw(cs, fnGetChunk, &lc, cx, cz)) {
+                lc.reset();
+                continue;
+            }
+            if (lc.get() != nullptr) {
+                const uint32_t subBits = ReadLevelChunkPopulatedSubchunksSafe(lc.get());
+                outLoadedMask[rowBase + static_cast<size_t>(cx - originChunkX)] = 0x80000000u | (subBits & 0x00FFFFFFu);
+                ++loadedCount;
+            }
+        }
+    }
+
+    ::ReleaseSRWLockShared(&g_ChunkSrcLock);
+
+    const uint64_t curEpoch = g_WorldEpoch.load(std::memory_order_acquire);
+    if (loadedCount > 0 && g_LoggedChunkSrcEpoch.exchange(curEpoch, std::memory_order_acq_rel) != curEpoch) {
+        HostLogFmt("INFO", "[HostChunk] QueryLoadedChunkGridV2 active: dim=%d center=(%d,%d) rad=%d loadedChunks=%d",
+                   dimId, centerChunkX, centerChunkZ, rad, loadedCount);
+    }
+    return loadedCount;
+}
+
 static const BedrockHostApiV1 g_HostApiTable = {
     sizeof(BedrockHostApiV1),
     BEDROCK_HOST_API_ABI_V1,
@@ -2635,7 +2832,8 @@ static const BedrockHostApiV2 g_HostApiV2Table = {
     &Api_QueryBiomeVisualById,
     &Api_GetCutoutMaskBuffer,
     &Api_LookupCutoutMaskId,
-    &Api_NotifyActiveWorldPath
+    &Api_NotifyActiveWorldPath,
+    &Api_QueryLoadedChunkGridV2
 };
 
 void RegistryLogCallback(const char* level, const char* msg) {
