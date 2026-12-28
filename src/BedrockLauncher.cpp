@@ -33,7 +33,7 @@
 namespace bedrockinjector {
 namespace {
 
-constexpr const char* kDefaultAppVersion = "1.1.9";
+constexpr const char* kDefaultAppVersion = "1.1.10";
 constexpr const char* kDefaultUpdateRepo = "purbeus/BedrockInjector";
 
 constexpr int kIdChkVibrantPt   = 101;
@@ -1109,6 +1109,304 @@ constexpr UINT kMsgLaunchDone       = WM_APP + 1u;
 constexpr UINT kMsgUpdateCheckDone  = WM_APP + 2u;
 constexpr UINT kMsgUpdateProgress   = WM_APP + 3u;
 constexpr UINT kMsgUpdateApplyDone  = WM_APP + 4u;
+constexpr UINT kMsgUpdateStage      = WM_APP + 5u;
+
+std::filesystem::path GetSelfExePath() {
+    std::wstring buf(1024u, L'\0');
+    for (;;) {
+        const DWORD len = GetModuleFileNameW(nullptr, buf.data(), static_cast<DWORD>(buf.size()));
+        if (len == 0u) return {};
+        if (len < buf.size() - 1u) {
+            buf.resize(len);
+            return std::filesystem::path(buf);
+        }
+        if (buf.size() >= 32768u) return {};
+        buf.resize(buf.size() * 2u);
+    }
+}
+
+std::wstring QuoteWindowsArg(const std::wstring& arg) {
+    std::wstring out;
+    out.reserve(arg.size() + 4u);
+    out.push_back(L'"');
+    size_t backslashes = 0u;
+    for (wchar_t c : arg) {
+        if (c == L'\\') {
+            ++backslashes;
+        } else if (c == L'"') {
+            out.append(backslashes * 2u + 1u, L'\\');
+            out.push_back(L'"');
+            backslashes = 0u;
+        } else {
+            if (backslashes > 0u) {
+                out.append(backslashes, L'\\');
+                backslashes = 0u;
+            }
+            out.push_back(c);
+        }
+    }
+    if (backslashes > 0u) out.append(backslashes * 2u, L'\\');
+    out.push_back(L'"');
+    return out;
+}
+
+std::wstring ResolvePowerShellExe() {
+    wchar_t sysDir[MAX_PATH]{};
+    const UINT n = GetSystemDirectoryW(sysDir, MAX_PATH);
+    if (n > 0u && n < MAX_PATH - 48u) {
+        const std::filesystem::path p = std::filesystem::path(std::wstring(sysDir, n)) /
+                                        L"WindowsPowerShell" / L"v1.0" / L"powershell.exe";
+        std::error_code ec;
+        if (std::filesystem::is_regular_file(p, ec)) return p.wstring();
+    }
+    return L"powershell.exe";
+}
+
+bool RunPowerShellHidden(
+    const std::wstring&          psExe,
+    const std::wstring&          psCommand,
+    const std::filesystem::path& workDir,
+    DWORD                        timeoutMs,
+    DWORD*                       outExitCode = nullptr
+) {
+    std::wstring cmd = QuoteWindowsArg(psExe) + L" -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command " +
+                       QuoteWindowsArg(psCommand);
+    STARTUPINFOW si{};
+    si.cb = sizeof(si);
+    PROCESS_INFORMATION pi{};
+    const wchar_t* appName = (psExe != L"powershell.exe") ? psExe.c_str() : nullptr;
+    if (!CreateProcessW(appName, cmd.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW,
+                        nullptr, workDir.c_str(), &si, &pi)) {
+        return false;
+    }
+    const DWORD wr = WaitForSingleObject(pi.hProcess, timeoutMs);
+    DWORD exitCode = 1u;
+    if (wr == WAIT_OBJECT_0) {
+        GetExitCodeProcess(pi.hProcess, &exitCode);
+    } else {
+        TerminateProcess(pi.hProcess, 1u);
+    }
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    if (outExitCode) *outExitCode = exitCode;
+    return (wr == WAIT_OBJECT_0 && exitCode == 0u);
+}
+
+void ClearZoneIdentifier(const std::filesystem::path& filePath) {
+    const std::wstring ads = filePath.wstring() + L":Zone.Identifier";
+    DeleteFileW(ads.c_str());
+}
+
+bool CopyFileWithRetryAndRenameAside(
+    const std::filesystem::path& src,
+    const std::filesystem::path& dst,
+    DWORD&                       outErr
+) {
+    outErr = ERROR_SUCCESS;
+    std::error_code ec;
+    if (dst.has_parent_path()) {
+        std::filesystem::create_directories(dst.parent_path(), ec);
+    }
+
+    const DWORD dstAttr = GetFileAttributesW(dst.c_str());
+    if (dstAttr != INVALID_FILE_ATTRIBUTES && (dstAttr & FILE_ATTRIBUTE_READONLY) != 0u) {
+        SetFileAttributesW(dst.c_str(), dstAttr & ~FILE_ATTRIBUTE_READONLY);
+    }
+
+    DWORD lastErr = ERROR_SUCCESS;
+    for (int attempt = 0; attempt < 30; ++attempt) {
+        if (CopyFileW(src.c_str(), dst.c_str(), FALSE)) {
+            ClearZoneIdentifier(dst);
+            return true;
+        }
+        lastErr = GetLastError();
+        if (lastErr == ERROR_SHARING_VIOLATION || lastErr == ERROR_ACCESS_DENIED || lastErr == ERROR_USER_MAPPED_FILE) {
+            // Windows permits renaming an active/mapped EXE or DLL aside so the replacement can be copied into place
+            std::filesystem::path oldPath = dst.wstring() + L".old";
+            if (!MoveFileExW(dst.c_str(), oldPath.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+                oldPath = dst.wstring() + L".old." + std::to_wstring(GetCurrentProcessId());
+                MoveFileExW(dst.c_str(), oldPath.c_str(), MOVEFILE_REPLACE_EXISTING);
+            }
+            if (CopyFileW(src.c_str(), dst.c_str(), FALSE)) {
+                ClearZoneIdentifier(dst);
+                return true;
+            }
+            lastErr = GetLastError();
+        }
+        Sleep(250u);
+    }
+    outErr = lastErr;
+    return false;
+}
+
+int RunApplyUpdateMode(
+    DWORD                        parentPid,
+    const std::filesystem::path& srcRoot,
+    const std::filesystem::path& dstRoot,
+    const std::filesystem::path& stagingDir,
+    bool                         noRelaunch
+) {
+    std::error_code ec;
+    if (srcRoot.empty() || dstRoot.empty() ||
+        !std::filesystem::is_directory(srcRoot, ec) ||
+        !std::filesystem::is_directory(dstRoot, ec) ||
+        !std::filesystem::is_regular_file(srcRoot / L"BedrockLauncher.exe", ec) ||
+        !std::filesystem::is_regular_file(srcRoot / L"BedrockInjector.exe", ec)) {
+        if (!noRelaunch) {
+            MessageBoxW(nullptr, L"Staged update directory is missing required binaries.", L"BedrockLauncher — Update", MB_OK | MB_ICONERROR);
+        }
+        return 2;
+    }
+
+    const auto logsDir = dstRoot / L"logs";
+    std::filesystem::create_directories(logsDir, ec);
+
+    if (parentPid != 0u) {
+        if (HANDLE hParent = OpenProcess(SYNCHRONIZE, FALSE, parentPid)) {
+            WaitForSingleObject(hParent, 30000u);
+            CloseHandle(hParent);
+        }
+        Sleep(200u);
+    }
+
+    AppendUnifiedLog(logsDir, "UPDATER", "INFO",
+                     "Applying staged update into " + WideToUtf8(dstRoot.wstring()));
+
+    size_t copiedCount = 0u;
+    std::filesystem::path failedRel;
+    DWORD failedErr = ERROR_SUCCESS;
+
+    for (std::filesystem::recursive_directory_iterator it(srcRoot, ec), end; !ec && it != end; it.increment(ec)) {
+        const auto rel = it->path().lexically_relative(srcRoot);
+        if (rel.empty()) continue;
+
+        const std::wstring top = rel.begin()->wstring();
+        if (_wcsicmp(top.c_str(), L"logs") == 0 ||
+            _wcsicmp(top.c_str(), L"lod_cache") == 0 ||
+            _wcsicmp(top.c_str(), L"_update_staging") == 0) {
+            if (it->is_directory(ec)) it.disable_recursion_pending();
+            continue;
+        }
+
+        const auto dstPath = dstRoot / rel;
+        if (it->is_directory(ec)) {
+            std::filesystem::create_directories(dstPath, ec);
+            continue;
+        }
+        if (!it->is_regular_file(ec)) continue;
+
+        // Preserve user's existing bedrock_mods.json (only install default if absent)
+        if (_wcsicmp(rel.wstring().c_str(), L"bedrock_mods.json") == 0 &&
+            std::filesystem::is_regular_file(dstPath, ec)) {
+            continue;
+        }
+
+        DWORD copyErr = ERROR_SUCCESS;
+        if (!CopyFileWithRetryAndRenameAside(it->path(), dstPath, copyErr)) {
+            failedRel = rel;
+            failedErr = copyErr;
+            break;
+        }
+        ++copiedCount;
+    }
+
+    if (ec && failedRel.empty()) {
+        failedRel = L"<directory scan>";
+        failedErr = static_cast<DWORD>(ec.value());
+    }
+
+    if (!failedRel.empty()) {
+        AppendUnifiedLog(logsDir, "UPDATER", "ERROR",
+                         "Failed to copy " + WideToUtf8(failedRel.wstring()) +
+                         " (Win32 err=" + std::to_string(failedErr) + ")");
+        if (!noRelaunch) {
+            const std::wstring msg =
+                L"Update failed while replacing:\n" + failedRel.wstring() +
+                L"\n\nWin32 error code: " + std::to_wstring(failedErr) +
+                L"\n\nMake sure Minecraft Bedrock and all BedrockInjector windows are closed, and that the install folder is writable (not blocked by antivirus or OneDrive).\n"
+                L"The downloaded update files remain in:\n" + srcRoot.wstring();
+            MessageBoxW(nullptr, msg.c_str(), L"BedrockLauncher — Update Failed", MB_OK | MB_ICONERROR);
+        }
+        return 1;
+    }
+
+    AppendUnifiedLog(logsDir, "UPDATER", "INFO",
+                     "Applied update cleanly (" + std::to_string(copiedCount) + " files updated).");
+
+    if (!noRelaunch) {
+        const auto dstLauncher = dstRoot / L"BedrockLauncher.exe";
+        std::wstring cmd = QuoteWindowsArg(dstLauncher.wstring());
+        if (!stagingDir.empty()) {
+            cmd += L" --cleanup-staging " + QuoteWindowsArg(stagingDir.wstring()) +
+                   L" --cleanup-pid " + std::to_wstring(GetCurrentProcessId());
+        }
+        STARTUPINFOW si{};
+        si.cb = sizeof(si);
+        PROCESS_INFORMATION pi{};
+        if (CreateProcessW(dstLauncher.c_str(), cmd.data(), nullptr, nullptr, FALSE, 0u,
+                           nullptr, dstRoot.c_str(), &si, &pi)) {
+            CloseHandle(pi.hThread);
+            CloseHandle(pi.hProcess);
+        } else {
+            const DWORD err = GetLastError();
+            AppendUnifiedLog(logsDir, "UPDATER", "ERROR",
+                             "Update succeeded but failed to relaunch BedrockLauncher.exe (Win32 err=" + std::to_string(err) + ")");
+            const std::wstring msg =
+                L"Update installed, but BedrockLauncher.exe could not be restarted automatically (Win32 err=" +
+                std::to_wstring(err) + L"). Please reopen BedrockLauncher.exe manually.";
+            MessageBoxW(nullptr, msg.c_str(), L"BedrockLauncher — Update", MB_OK | MB_ICONWARNING);
+        }
+    }
+    return 0;
+}
+
+struct CleanupStagingParam {
+    std::filesystem::path rootDir;
+    std::filesystem::path stagingDir;
+    DWORD                 waitPid = 0u;
+};
+
+DWORD WINAPI CleanupStagingWorkerThread(LPVOID param) {
+    std::unique_ptr<CleanupStagingParam> p(static_cast<CleanupStagingParam*>(param));
+    if (!p) return 0u;
+
+    if (p->waitPid != 0u) {
+        if (HANDLE hWait = OpenProcess(SYNCHRONIZE, FALSE, p->waitPid)) {
+            WaitForSingleObject(hWait, 15000u);
+            CloseHandle(hWait);
+        }
+    }
+
+    std::error_code ec;
+    // Security guard: only delete a staging dir named "_update_staging" directly inside rootDir
+    if (!p->stagingDir.empty() && _wcsicmp(p->stagingDir.filename().wstring().c_str(), L"_update_staging") == 0) {
+        const auto canonParent = std::filesystem::weakly_canonical(p->stagingDir.parent_path(), ec);
+        const auto canonRoot   = std::filesystem::weakly_canonical(p->rootDir, ec);
+        if (!ec && _wcsicmp(canonParent.wstring().c_str(), canonRoot.wstring().c_str()) == 0) {
+            for (int attempt = 0; attempt < 15; ++attempt) {
+                std::filesystem::remove_all(p->stagingDir, ec);
+                if (!std::filesystem::exists(p->stagingDir, ec)) break;
+                Sleep(250u);
+            }
+        }
+    }
+
+    // Remove any *.old / *.old.<pid> backups left from rename-aside replacement
+    const std::filesystem::path scanDirs[] = { p->rootDir, p->rootDir / L"VibrantPT", p->rootDir / L"BedrockLOD" };
+    for (const auto& dir : scanDirs) {
+        if (!std::filesystem::is_directory(dir, ec)) continue;
+        for (const auto& e : std::filesystem::directory_iterator(dir, ec)) {
+            if (!e.is_regular_file(ec)) continue;
+            const std::wstring fn = e.path().filename().wstring();
+            const bool isOld = (fn.size() > 4u && _wcsicmp(fn.c_str() + fn.size() - 4u, L".old") == 0) ||
+                               (fn.find(L".old.") != std::wstring::npos);
+            if (isOld) {
+                std::filesystem::remove(e.path(), ec);
+            }
+        }
+    }
+    return 0u;
+}
 
 struct LaunchWorkerResult {
     bool         ok = false;
@@ -1130,7 +1428,9 @@ struct UpdateCheckWorkerResult {
 struct UpdateApplyWorkerResult {
     bool                  ok = false;
     std::wstring          status;
-    std::filesystem::path helperScript;
+    std::filesystem::path updaterExe;
+    std::filesystem::path payloadRoot;
+    std::filesystem::path stagingDir;
 };
 
 DWORD WINAPI UpdateCheckWorkerThread(LPVOID param) {
@@ -1184,10 +1484,13 @@ DWORD WINAPI UpdateApplyWorkerThread(LPVOID param) {
     }
 
     // 1. Download ZIP asset via WinHTTP (strict GitHub HTTPS host allowlist)
+    AppendUnifiedLog(g_State.logsDir, "UPDATER", "INFO",
+                     "Starting update download for " + rel.tagName + " (" + rel.zipName + ")");
     std::wstring dlErr;
     if (!WinHttpFetchGithub(rel.zipUrl, L"application/octet-stream", 15000u, nullptr, &zipFile,
                             512u * 1024u * 1024u, hwnd, kMsgUpdateProgress, dlErr)) {
         res->status = dlErr.empty() ? L"Update download failed." : dlErr;
+        AppendUnifiedLog(g_State.logsDir, "UPDATER", "ERROR", "Download failed: " + WideToUtf8(res->status));
         std::filesystem::remove_all(stagingDir, ec);
         PostMessageW(hwnd, kMsgUpdateApplyDone, 0, reinterpret_cast<LPARAM>(res));
         return 0u;
@@ -1195,6 +1498,7 @@ DWORD WINAPI UpdateApplyWorkerThread(LPVOID param) {
 
     // 2. Verify SHA-256 against SHA256SUMS.txt if published alongside the release
     if (!rel.sumsUrl.empty()) {
+        PostMessageW(hwnd, kMsgUpdateStage, 0, reinterpret_cast<LPARAM>(L"Verifying SHA-256 checksum..."));
         std::string sumsTxt;
         std::wstring sumsErr;
         if (WinHttpFetchGithub(rel.sumsUrl, L"text/plain", 10000u, &sumsTxt, nullptr,
@@ -1204,30 +1508,39 @@ DWORD WINAPI UpdateApplyWorkerThread(LPVOID param) {
                 std::string actualHex;
                 if (!ComputeFileSha256Hex(zipFile, actualHex) || actualHex != expectedHex) {
                     res->status = L"Update aborted: SHA-256 checksum verification failed!";
+                    AppendUnifiedLog(g_State.logsDir, "UPDATER", "ERROR",
+                                     "SHA-256 mismatch (expected=" + expectedHex + " actual=" + actualHex + ")");
                     std::filesystem::remove_all(stagingDir, ec);
                     PostMessageW(hwnd, kMsgUpdateApplyDone, 0, reinterpret_cast<LPARAM>(res));
                     return 0u;
                 }
+                AppendUnifiedLog(g_State.logsDir, "UPDATER", "INFO", "SHA-256 verified: " + actualHex);
             }
         }
     }
 
-    // 3. Extract ZIP cleanly via PowerShell Expand-Archive (env vars prevent command injection)
+    // 3. Extract ZIP via .NET ZipFile (fast, UTF-16 safe via env vars), falling back to Expand-Archive
+    PostMessageW(hwnd, kMsgUpdateStage, 0, reinterpret_cast<LPARAM>(L"Extracting update archive..."));
     SetEnvironmentVariableW(L"BI_UPD_ZIP", zipFile.c_str());
     SetEnvironmentVariableW(L"BI_UPD_DST", extractDir.c_str());
-    std::wstring psCmd = L"powershell.exe -NoProfile -ExecutionPolicy Bypass -Command \"Expand-Archive -LiteralPath $env:BI_UPD_ZIP -DestinationPath $env:BI_UPD_DST -Force\"";
-    STARTUPINFOW si{}; si.cb = sizeof(si); PROCESS_INFORMATION pi{};
-    bool extractOk = false;
-    if (CreateProcessW(nullptr, psCmd.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, stagingDir.c_str(), &si, &pi)) {
-        const DWORD wr = WaitForSingleObject(pi.hProcess, 60000u);
-        DWORD exitCode = 1u;
-        if (wr == WAIT_OBJECT_0) GetExitCodeProcess(pi.hProcess, &exitCode);
-        CloseHandle(pi.hThread);
-        CloseHandle(pi.hProcess);
-        extractOk = (wr == WAIT_OBJECT_0 && exitCode == 0u);
+    const std::wstring psExe = ResolvePowerShellExe();
+    const std::wstring fastExtract =
+        L"$ErrorActionPreference='Stop'; $ProgressPreference='SilentlyContinue'; "
+        L"Add-Type -AssemblyName System.IO.Compression.FileSystem; "
+        L"if (Test-Path -LiteralPath $env:BI_UPD_DST) { Remove-Item -LiteralPath $env:BI_UPD_DST -Recurse -Force }; "
+        L"[System.IO.Compression.ZipFile]::ExtractToDirectory($env:BI_UPD_ZIP, $env:BI_UPD_DST)";
+    DWORD psExitCode = 1u;
+    bool extractOk = RunPowerShellHidden(psExe, fastExtract, stagingDir, 180000u, &psExitCode);
+    if (!extractOk) {
+        std::filesystem::create_directories(extractDir, ec);
+        const std::wstring fallbackExtract =
+            L"$ProgressPreference='SilentlyContinue'; "
+            L"Expand-Archive -LiteralPath $env:BI_UPD_ZIP -DestinationPath $env:BI_UPD_DST -Force";
+        extractOk = RunPowerShellHidden(psExe, fallbackExtract, stagingDir, 180000u, &psExitCode);
     }
     if (!extractOk) {
-        res->status = L"Failed to extract update ZIP archive.";
+        res->status = L"Failed to extract update ZIP archive (PowerShell exit code " + std::to_wstring(psExitCode) + L").";
+        AppendUnifiedLog(g_State.logsDir, "UPDATER", "ERROR", WideToUtf8(res->status));
         std::filesystem::remove_all(stagingDir, ec);
         PostMessageW(hwnd, kMsgUpdateApplyDone, 0, reinterpret_cast<LPARAM>(res));
         return 0u;
@@ -1246,6 +1559,7 @@ DWORD WINAPI UpdateApplyWorkerThread(LPVOID param) {
     if (!std::filesystem::is_regular_file(payloadRoot / L"BedrockLauncher.exe", ec) ||
         !std::filesystem::is_regular_file(payloadRoot / L"BedrockInjector.exe", ec)) {
         res->status = L"Invalid update package: missing BedrockLauncher.exe / BedrockInjector.exe.";
+        AppendUnifiedLog(g_State.logsDir, "UPDATER", "ERROR", WideToUtf8(res->status));
         std::filesystem::remove_all(stagingDir, ec);
         PostMessageW(hwnd, kMsgUpdateApplyDone, 0, reinterpret_cast<LPARAM>(res));
         return 0u;
@@ -1256,40 +1570,25 @@ DWORD WINAPI UpdateApplyWorkerThread(LPVOID param) {
         WriteUtf8File(payloadRoot / L"version.txt", rel.cleanVer + "\n");
     }
 
-    // 4. Generate self-cleaning atomic swap script that waits for this PID to exit, preserves user logs/cache/manifest,
-    //    copies updated binaries, unblocks MOTW, cleans _update_staging, and relaunches BedrockLauncher.exe!
-    const auto helperPath = stagingDir / L"apply_update.cmd";
-    const DWORD selfPid   = GetCurrentProcessId();
-    std::ostringstream bat;
-    bat << "@echo off\r\n"
-        << "setlocal EnableExtensions\r\n"
-        << "set \"SRC=" << payloadRoot.string() << "\"\r\n"
-        << "set \"DST=" << g_State.rootDir.string() << "\"\r\n"
-        << "set \"STG=" << stagingDir.string() << "\"\r\n"
-        << ":waitloop\r\n"
-        << "tasklist /FI \"PID eq " << selfPid << "\" 2>nul | find \"" << selfPid << "\" >nul\r\n"
-        << "if not errorlevel 1 (\r\n"
-        << "  ping -n 2 127.0.0.1 >nul\r\n"
-        << "  goto waitloop\r\n"
-        << ")\r\n"
-        << "robocopy \"%SRC%\" \"%DST%\" /E /R:4 /W:1 /XD logs lod_cache _update_staging /XF bedrock_mods.json >nul\r\n"
-        << "if not exist \"%DST%\\bedrock_mods.json\" if exist \"%SRC%\\bedrock_mods.json\" copy /Y \"%SRC%\\bedrock_mods.json\" \"%DST%\\bedrock_mods.json\" >nul\r\n"
-        << "powershell -NoProfile -ExecutionPolicy Bypass -Command \"Get-ChildItem -LiteralPath $env:DST -Recurse -File | Unblock-File -ErrorAction SilentlyContinue\" >nul 2>&1\r\n"
-        << "start \"\" \"%DST%\\BedrockLauncher.exe\"\r\n"
-        << "ping -n 2 127.0.0.1 >nul\r\n"
-        << "rmdir /S /Q \"%STG%\" >nul 2>&1\r\n"
-        << "exit /b 0\r\n";
-
-    if (!WriteUtf8File(helperPath, bat.str())) {
-        res->status = L"Failed to write update helper script.";
+    // 4. Copy this GUI executable to _update_staging\BedrockUpdater.exe and invoke it in native --apply-update mode.
+    //    This avoids cmd.exe, CREATE_NO_WINDOW|DETACHED_PROCESS console flashes, AutoRun hooks, PATH/find conflicts,
+    //    and ANSI/OEM codepage / '%' path corruption completely.
+    const auto selfExe    = GetSelfExePath();
+    const auto updaterExe = stagingDir / L"BedrockUpdater.exe";
+    if (selfExe.empty() || !CopyFileW(selfExe.c_str(), updaterExe.c_str(), FALSE)) {
+        const DWORD err = GetLastError();
+        res->status = L"Failed to stage native updater binary (Win32 err=" + std::to_wstring(err) + L").";
+        AppendUnifiedLog(g_State.logsDir, "UPDATER", "ERROR", WideToUtf8(res->status));
         std::filesystem::remove_all(stagingDir, ec);
         PostMessageW(hwnd, kMsgUpdateApplyDone, 0, reinterpret_cast<LPARAM>(res));
         return 0u;
     }
 
-    res->ok           = true;
-    res->helperScript = helperPath;
-    res->status       = L"Installing update " + Utf8ToWide(rel.tagName) + L" and restarting launcher...";
+    res->ok          = true;
+    res->updaterExe  = updaterExe;
+    res->payloadRoot = payloadRoot;
+    res->stagingDir  = stagingDir;
+    res->status      = L"Installing update " + Utf8ToWide(rel.tagName) + L" and restarting launcher...";
     PostMessageW(hwnd, kMsgUpdateApplyDone, 0, reinterpret_cast<LPARAM>(res));
     return 0u;
 }
@@ -1844,23 +2143,43 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         SetDlgItemTextW(hwnd, kIdLblStatus, msg.c_str());
         return 0;
     }
+    case kMsgUpdateStage: {
+        const wchar_t* stageText = reinterpret_cast<const wchar_t*>(lp);
+        if (stageText != nullptr && stageText[0] != L'\0') {
+            SetDlgItemTextW(hwnd, kIdLblStatus, stageText);
+        }
+        return 0;
+    }
     case kMsgUpdateApplyDone: {
         std::unique_ptr<UpdateApplyWorkerResult> res(reinterpret_cast<UpdateApplyWorkerResult*>(lp));
         g_State.updateBusy = false;
-        if (res && res->ok && !res->helperScript.empty()) {
+        if (res && res->ok && !res->updaterExe.empty()) {
             SetDlgItemTextW(hwnd, kIdLblStatus, res->status.c_str());
-            std::wstring cmd = L"cmd.exe /C \"\"" + res->helperScript.wstring() + L"\"\"";
+            std::wstring cmd = QuoteWindowsArg(res->updaterExe.wstring())
+                + L" --apply-update"
+                + L" --pid " + std::to_wstring(GetCurrentProcessId())
+                + L" --src " + QuoteWindowsArg(res->payloadRoot.wstring())
+                + L" --dst " + QuoteWindowsArg(g_State.rootDir.wstring())
+                + L" --stg " + QuoteWindowsArg(res->stagingDir.wstring());
             STARTUPINFOW si{}; si.cb = sizeof(si); PROCESS_INFORMATION pi{};
-            if (CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW | DETACHED_PROCESS,
+            if (CreateProcessW(res->updaterExe.c_str(), cmd.data(), nullptr, nullptr, FALSE, 0u,
                                nullptr, g_State.rootDir.c_str(), &si, &pi)) {
+                AppendUnifiedLog(g_State.logsDir, "UPDATER", "INFO",
+                                 "Handed off update swap to native BedrockUpdater.exe (pid=" +
+                                 std::to_string(pi.dwProcessId) + ")");
                 CloseHandle(pi.hThread);
                 CloseHandle(pi.hProcess);
                 PostQuitMessage(0);
                 return 0;
             }
+            const DWORD err = GetLastError();
+            AppendUnifiedLog(g_State.logsDir, "UPDATER", "ERROR",
+                             "Failed to launch BedrockUpdater.exe (Win32 err=" + std::to_string(err) + ")");
             EnableWindow(GetDlgItem(hwnd, kIdBtnLaunch), TRUE);
             EnableWindow(GetDlgItem(hwnd, kIdBtnUpdate), TRUE);
-            MessageBoxW(hwnd, L"Failed to launch update helper script.", L"BedrockLauncher — Update", MB_OK | MB_ICONERROR);
+            const std::wstring errMsg = L"Failed to launch native updater (Win32 err=" + std::to_wstring(err) + L").";
+            SetDlgItemTextW(hwnd, kIdLblStatus, errMsg.c_str());
+            MessageBoxW(hwnd, errMsg.c_str(), L"BedrockLauncher — Update", MB_OK | MB_ICONERROR);
         } else {
             EnableWindow(GetDlgItem(hwnd, kIdBtnLaunch), TRUE);
             EnableWindow(GetDlgItem(hwnd, kIdBtnUpdate), TRUE);
@@ -1904,9 +2223,8 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR /*cmdLine*/, int nCmdShow)
     using namespace bedrockinjector;
     SetProcessDPIAware();
 
-    wchar_t exePath[MAX_PATH]{};
-    GetModuleFileNameW(nullptr, exePath, MAX_PATH);
-    g_State.rootDir         = std::filesystem::path(exePath).parent_path();
+    const auto selfExePath  = GetSelfExePath();
+    g_State.rootDir         = selfExePath.parent_path();
     g_State.logsDir         = g_State.rootDir / L"logs";
     g_State.lodCacheDir     = g_State.rootDir / L"lod_cache";
     g_State.manifestPath    = g_State.rootDir / L"bedrock_mods.json";
@@ -1917,20 +2235,48 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR /*cmdLine*/, int nCmdShow)
     g_State.lodSettingsPath = g_State.logsDir / L"bedrocklod_settings.json";
 
     // S-04: Match CLI flags as exact argv tokens (never substring wcsstr)
-    bool fixAclsFlag = false;
-    bool silentFlag  = false;
+    bool fixAclsFlag     = false;
+    bool silentFlag      = false;
+    bool applyUpdateFlag = false;
+    bool noRelaunchFlag  = false;
+    DWORD updateParentPid = 0u;
+    std::filesystem::path updateSrcDir;
+    std::filesystem::path updateDstDir;
+    std::filesystem::path updateStgDir;
+    std::filesystem::path cleanupStgDir;
+    DWORD cleanupWaitPid = 0u;
     int argc = 0;
     if (LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc); argv != nullptr) {
         for (int i = 1; i < argc; ++i) {
             if (std::wcscmp(argv[i], L"--fix-acls") == 0) fixAclsFlag = true;
             else if (std::wcscmp(argv[i], L"--silent") == 0) silentFlag = true;
+            else if (std::wcscmp(argv[i], L"--apply-update") == 0) applyUpdateFlag = true;
+            else if (std::wcscmp(argv[i], L"--no-relaunch") == 0) noRelaunchFlag = true;
+            else if (std::wcscmp(argv[i], L"--pid") == 0 && i + 1 < argc) updateParentPid = static_cast<DWORD>(std::wcstoul(argv[++i], nullptr, 10));
+            else if (std::wcscmp(argv[i], L"--src") == 0 && i + 1 < argc) updateSrcDir = argv[++i];
+            else if (std::wcscmp(argv[i], L"--dst") == 0 && i + 1 < argc) updateDstDir = argv[++i];
+            else if (std::wcscmp(argv[i], L"--stg") == 0 && i + 1 < argc) updateStgDir = argv[++i];
+            else if (std::wcscmp(argv[i], L"--cleanup-staging") == 0 && i + 1 < argc) cleanupStgDir = argv[++i];
+            else if (std::wcscmp(argv[i], L"--cleanup-pid") == 0 && i + 1 < argc) cleanupWaitPid = static_cast<DWORD>(std::wcstoul(argv[++i], nullptr, 10));
         }
         LocalFree(argv);
+    }
+
+    if (applyUpdateFlag) {
+        return RunApplyUpdateMode(updateParentPid, updateSrcDir, updateDstDir, updateStgDir, noRelaunchFlag);
     }
 
     std::error_code ec;
     std::filesystem::create_directories(g_State.logsDir, ec);
     std::filesystem::create_directories(g_State.lodCacheDir, ec);
+
+    if (!cleanupStgDir.empty()) {
+        if (auto* cp = new CleanupStagingParam{ g_State.rootDir, cleanupStgDir, cleanupWaitPid }) {
+            HANDLE hClean = CreateThread(nullptr, 0u, &CleanupStagingWorkerThread, cp, 0u, nullptr);
+            if (hClean != nullptr) CloseHandle(hClean);
+            else delete cp;
+        }
+    }
 
     if (fixAclsFlag) {
         // S-04: Verify rootDir actually belongs to a BedrockRuntime deployment before modifying ACLs

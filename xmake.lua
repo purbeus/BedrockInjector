@@ -1,5 +1,5 @@
 set_project("BedrockInjector")
-set_version("1.1.9")
+set_version("1.1.10")
 set_languages("cxx20")
 
 add_rules("mode.release", "mode.debug")
