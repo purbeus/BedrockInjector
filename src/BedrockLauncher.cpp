@@ -32,7 +32,7 @@
 namespace bedrockinjector {
 namespace {
 
-constexpr const char* kDefaultAppVersion = "1.1.1";
+constexpr const char* kDefaultAppVersion = "1.1.2";
 constexpr const char* kDefaultUpdateRepo = "purbeus/BedrockInjector";
 
 constexpr int kIdChkVibrantPt   = 101;
