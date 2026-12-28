@@ -392,8 +392,8 @@ def main() -> int:
     if args.git_release:
         do_git_release(tag)
         print("")
-        print("Publish GitHub Release with:")
-        print(f'  gh release create {tag} "{zip_path}" "{sums_path}" --repo purbeus/BedrockInjector --title "BedrockInjector Suite {tag}" --notes "Portable Win64 release of BedrockInjector + VibrantPT + BedrockLOD for retail Bedrock 1.26.7101.0."')
+        print("Publish GitHub Release with (no gh CLI required — uses Git Credential Manager + GitHub REST API):")
+        print(f'  python "{Path(__file__).resolve().parent / "publish_release.py"}" --tag {tag} --notes "Portable Win64 release of BedrockInjector + VibrantPT + BedrockLOD for retail Bedrock 1.26.7101.0."')
 
     if not args.no_open:
         subprocess.Popen(["explorer.exe", f"/select,{zip_path}"])
