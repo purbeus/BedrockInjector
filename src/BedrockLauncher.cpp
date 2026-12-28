@@ -8,6 +8,7 @@
 #include <AclAPI.h>
 #include <bcrypt.h>
 #include <CommCtrl.h>
+#include <dxgi1_4.h>
 #include <sddl.h>
 #include <shellapi.h>
 #include <TlHelp32.h>
@@ -32,7 +33,7 @@
 namespace bedrockinjector {
 namespace {
 
-constexpr const char* kDefaultAppVersion = "1.1.2";
+constexpr const char* kDefaultAppVersion = "1.1.3";
 constexpr const char* kDefaultUpdateRepo = "purbeus/BedrockInjector";
 
 constexpr int kIdChkVibrantPt   = 101;
@@ -48,6 +49,7 @@ constexpr int kIdBtnLogs        = 115;
 constexpr int kIdBtnSeeder      = 116;
 constexpr int kIdBtnCache       = 117;
 constexpr int kIdBtnUpdate      = 118;
+constexpr int kIdBtnSubmitLogs  = 119;
 
 constexpr int kIdLblTitle       = 200;
 constexpr int kIdLblPeStatus    = 201;
@@ -133,6 +135,15 @@ std::wstring Utf8ToWide(const std::string& s) {
     std::wstring w(static_cast<size_t>(n), L'\0');
     MultiByteToWideChar(CP_UTF8, 0, s.c_str(), static_cast<int>(s.size()), w.data(), n);
     return w;
+}
+
+std::string WideToUtf8(const std::wstring& w) {
+    if (w.empty()) return {};
+    const int n = WideCharToMultiByte(CP_UTF8, 0, w.c_str(), static_cast<int>(w.size()), nullptr, 0, nullptr, nullptr);
+    if (n <= 0) return {};
+    std::string s(static_cast<size_t>(n), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, w.c_str(), static_cast<int>(w.size()), s.data(), n, nullptr, nullptr);
+    return s;
 }
 
 bool ReadPeKeyFromFile(const std::filesystem::path& exePath, std::string& outKey) {
@@ -1348,6 +1359,284 @@ void RefreshUiControls() {
     EnableWindow(GetDlgItem(g_State.hwnd, kIdBtnSeeder),     g_State.enableBedrockLod ? TRUE : FALSE);
 }
 
+std::string RedactPersonalPaths(std::string text) {
+    char userBuf[256]{};
+    const DWORD n = GetEnvironmentVariableA("USERNAME", userBuf, static_cast<DWORD>(sizeof(userBuf)));
+    if (n == 0u || n >= sizeof(userBuf)) return text;
+    std::string user(userBuf, n);
+    if (user.size() < 2u) return text;
+    std::string userLower = user;
+    std::transform(userLower.begin(), userLower.end(), userLower.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+
+    // Case-insensitive replace of "\Users\<username>" or "/Users/<username>"
+    const std::string needles[2] = { "\\users\\" + userLower, "/users/" + userLower };
+    const char*       repls[2]   = { "\\Users\\<USER>",       "/Users/<USER>" };
+    std::string lower = text;
+    std::transform(lower.begin(), lower.end(), lower.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    for (int k = 0; k < 2; ++k) {
+        size_t pos = 0u;
+        while ((pos = lower.find(needles[k], pos)) != std::string::npos) {
+            text.replace(pos, needles[k].size(), repls[k]);
+            lower.replace(pos, needles[k].size(), repls[k]);
+            pos += std::strlen(repls[k]);
+        }
+    }
+    return text;
+}
+
+std::string UrlEncodeComponent(const std::string& in) {
+    static constexpr char kHex[] = "0123456789ABCDEF";
+    std::string out;
+    out.reserve(in.size() * 3u / 2u);
+    for (unsigned char c : in) {
+        if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+            c == '-' || c == '_' || c == '.' || c == '~') {
+            out.push_back(static_cast<char>(c));
+        } else {
+            out.push_back('%');
+            out.push_back(kHex[(c >> 4u) & 0xFu]);
+            out.push_back(kHex[c & 0xFu]);
+        }
+    }
+    return out;
+}
+
+bool CopyUtf8ToClipboard(HWND hwnd, const std::string& utf8) {
+    const std::wstring w = Utf8ToWide(utf8);
+    if (w.empty() || !OpenClipboard(hwnd)) return false;
+    EmptyClipboard();
+    const SIZE_T bytes = (w.size() + 1u) * sizeof(wchar_t);
+    HGLOBAL hMem = GlobalAlloc(GMEM_MOVEABLE, bytes);
+    if (hMem == nullptr) {
+        CloseClipboard();
+        return false;
+    }
+    if (void* dst = GlobalLock(hMem)) {
+        std::memcpy(dst, w.c_str(), bytes);
+        GlobalUnlock(hMem);
+    }
+    SetClipboardData(CF_UNICODETEXT, hMem);
+    CloseClipboard();
+    return true;
+}
+
+std::vector<std::string> ReadFileLinesCapped(const std::filesystem::path& path, size_t maxBytesTail = 512u * 1024u) {
+    std::vector<std::string> lines;
+    std::ifstream in(path, std::ios::in | std::ios::binary);
+    if (!in.is_open()) return lines;
+    in.seekg(0, std::ios::end);
+    const std::streamoff sz = in.tellg();
+    if (sz <= 0) return lines;
+    if (static_cast<uint64_t>(sz) > maxBytesTail) {
+        in.seekg(sz - static_cast<std::streamoff>(maxBytesTail), std::ios::beg);
+        std::string discard;
+        std::getline(in, discard); // align to next full line
+    } else {
+        in.seekg(0, std::ios::beg);
+    }
+    std::string line;
+    while (std::getline(in, line)) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        lines.push_back(std::move(line));
+    }
+    return lines;
+}
+
+std::vector<std::string> FilterMatchingTail(
+    const std::vector<std::string>& lines,
+    const std::vector<const char*>& patterns,
+    size_t                          maxKeep
+) {
+    std::vector<std::string> hits;
+    for (const auto& l : lines) {
+        for (const char* pat : patterns) {
+            if (l.find(pat) != std::string::npos) {
+                hits.push_back(l);
+                break;
+            }
+        }
+    }
+    if (hits.size() > maxKeep) {
+        hits.erase(hits.begin(), hits.begin() + static_cast<ptrdiff_t>(hits.size() - maxKeep));
+    }
+    return hits;
+}
+
+std::string ProbeHardwareSummary(std::string& outPrimaryGpu) {
+    outPrimaryGpu = "Unknown GPU";
+    std::ostringstream oss;
+
+    IDXGIFactory1* fac = nullptr;
+    uint64_t bestVram = 0ull;
+    if (SUCCEEDED(CreateDXGIFactory1(__uuidof(IDXGIFactory1), reinterpret_cast<void**>(&fac))) && fac != nullptr) {
+        for (UINT i = 0u;; ++i) {
+            IDXGIAdapter1* adp = nullptr;
+            if (fac->EnumAdapters1(i, &adp) == DXGI_ERROR_NOT_FOUND) break;
+            if (adp == nullptr) continue;
+            DXGI_ADAPTER_DESC1 desc{};
+            if (SUCCEEDED(adp->GetDesc1(&desc)) && (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) == 0u) {
+                char nameBuf[256]{};
+                WideCharToMultiByte(CP_UTF8, 0, desc.Description, -1, nameBuf, static_cast<int>(sizeof(nameBuf)), nullptr, nullptr);
+                const uint64_t dedMb = desc.DedicatedVideoMemory / (1024ull * 1024ull);
+                const uint64_t shdMb = desc.SharedSystemMemory / (1024ull * 1024ull);
+                oss << "- GPU[" << i << "]: " << nameBuf << " (Dedicated VRAM: " << dedMb << " MB, Shared: " << shdMb << " MB)\n";
+                if (desc.DedicatedVideoMemory >= bestVram) {
+                    bestVram = desc.DedicatedVideoMemory;
+                    outPrimaryGpu = nameBuf;
+                }
+            }
+            adp->Release();
+        }
+        fac->Release();
+    }
+
+    SYSTEM_INFO si{};
+    GetSystemInfo(&si);
+    MEMORYSTATUSEX ms{};
+    ms.dwLength = sizeof(ms);
+    if (GlobalMemoryStatusEx(&ms)) {
+        oss << "- RAM: " << (ms.ullAvailPhys / (1024ull * 1024ull)) << " MB free / "
+            << (ms.ullTotalPhys / (1024ull * 1024ull)) << " MB total\n";
+    }
+    oss << "- CPU Cores (logical): " << si.dwNumberOfProcessors << "\n";
+    oss << "- Suite Version: v" << g_State.installedVersion << "\n";
+    oss << "- Mods Enabled: VibrantPT=" << (g_State.enableVibrantPt ? "ON" : "OFF")
+        << ", BedrockLOD=" << (g_State.enableBedrockLod ? "ON" : "OFF") << "\n";
+    if (!g_State.peStatusText.empty()) {
+        oss << "- Bedrock Target: " << WideToUtf8(g_State.peStatusText) << "\n";
+    }
+    return oss.str();
+}
+
+void HandleSubmitLogs(HWND hwnd) {
+    SetDlgItemTextW(hwnd, kIdLblStatus, L"Collecting & redacting telemetry logs...");
+    std::string primaryGpu;
+    const std::string hwBlock = ProbeHardwareSummary(primaryGpu);
+
+    const auto calibLines = ReadFileLinesCapped(g_State.logsDir / L"vibrantpt_calibration.log");
+    const auto hitchLines = ReadFileLinesCapped(g_State.logsDir / L"vibrantpt_hitch.log");
+    const auto injLines   = ReadFileLinesCapped(g_State.logsDir / L"bedrockinjector.log");
+    const auto crashLines = ReadFileLinesCapped(g_State.logsDir / L"bedrockinjector_crash.log");
+
+    const auto vptHw       = FilterMatchingTail(calibLines, { "[VPT_HW]" }, 2u);
+    const auto vptSettings = FilterMatchingTail(calibLines, { "[VPT_SETTINGS]" }, 4u);
+    const auto vptPerf     = FilterMatchingTail(calibLines, { "[VPT_PERF]", "[VPT_PERF_FINAL]" }, 6u);
+    const auto vptMeta     = FilterMatchingTail(calibLines, { "[SL_FEATURES]", "[SWAPCHAIN_DESC]", "[PRESENT_PACE]", "[D3D12_DEVICE_REMOVED]", "[BLAS_STAGE_FAIL]", "[RD_SPLICE_WARN]" }, 8u);
+    const auto lodStats    = FilterMatchingTail(injLines,   { "[HorizonStats]", "[HorizonShadow]", "[HorizonRenderer]", "[LodGpuArena]" }, 8u);
+    const auto injErrors   = FilterMatchingTail(injLines,   { "[ERROR]", "[WARN]", "FAILED", "crash", "Exception" }, 12u);
+
+    std::ostringstream summary;
+    summary << "### System & Suite\n" << hwBlock << "\n";
+    if (!vptHw.empty() || !vptSettings.empty()) {
+        summary << "### VibrantPT Hardware & Settings\n```text\n";
+        for (const auto& l : vptHw)       summary << l << "\n";
+        for (const auto& l : vptSettings) summary << l << "\n";
+        summary << "```\n\n";
+    }
+    if (!vptPerf.empty()) {
+        summary << "### VibrantPT Performance Telemetry (`[VPT_PERF]`)\n```text\n";
+        for (const auto& l : vptPerf) summary << l << "\n";
+        summary << "```\n\n";
+    }
+    if (!lodStats.empty()) {
+        summary << "### BedrockLOD Telemetry (`[HorizonStats]`)\n```text\n";
+        for (const auto& l : lodStats) summary << l << "\n";
+        summary << "```\n\n";
+    }
+    if (!hitchLines.empty()) {
+        summary << "### Recent Hitches (" << hitchLines.size() << " logged)\n```text\n";
+        const size_t start = (hitchLines.size() > 8u) ? (hitchLines.size() - 8u) : 0u;
+        for (size_t i = start; i < hitchLines.size(); ++i) summary << hitchLines[i] << "\n";
+        summary << "```\n\n";
+    }
+    if (!vptMeta.empty() || !injErrors.empty()) {
+        summary << "### Diagnostics / Warnings\n```text\n";
+        for (const auto& l : vptMeta)   summary << l << "\n";
+        for (const auto& l : injErrors) summary << l << "\n";
+        summary << "```\n\n";
+    }
+    if (!crashLines.empty()) {
+        summary << "### Crash Log Tail\n```text\n";
+        const size_t start = (crashLines.size() > 25u) ? (crashLines.size() - 25u) : 0u;
+        for (size_t i = start; i < crashLines.size(); ++i) summary << crashLines[i] << "\n";
+        summary << "```\n\n";
+    }
+    if (vptPerf.empty() && lodStats.empty() && hitchLines.empty() && injLines.empty()) {
+        summary << "_No in-world telemetry found yet. Launch Minecraft Bedrock, enter a world for ~15 seconds, then click Submit Logs again._\n\n";
+    }
+    summary << "### Notes (optional)\n_Describe what you were doing / FPS observed:_\n";
+
+    const std::string redactedSummary = RedactPersonalPaths(summary.str());
+
+    // Build full redacted bundle file in logs\diagnostic_report_YYYYMMDD_HHMMSS.txt
+    SYSTEMTIME st{};
+    GetLocalTime(&st);
+    wchar_t fname[96]{};
+    swprintf_s(fname, L"diagnostic_report_%04u%02u%02u_%02u%02u%02u.txt",
+               st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
+    const std::filesystem::path reportPath = g_State.logsDir / fname;
+
+    {
+        std::ostringstream full;
+        full << "=== BedrockInjector Suite Diagnostic Report (Redacted) ===\n\n";
+        full << redactedSummary << "\n";
+
+        auto appendFileSection = [&](const char* title, const std::filesystem::path& p, size_t maxTailLines) {
+            const auto ls = ReadFileLinesCapped(p);
+            if (ls.empty()) return;
+            full << "=== " << title << " (last " << std::min(ls.size(), maxTailLines) << " of " << ls.size() << " lines) ===\n";
+            const size_t beg = (ls.size() > maxTailLines) ? (ls.size() - maxTailLines) : 0u;
+            for (size_t i = beg; i < ls.size(); ++i) {
+                full << RedactPersonalPaths(ls[i]) << "\n";
+            }
+            full << "\n";
+        };
+        appendFileSection("bedrock_mods.json", g_State.manifestPath, 100u);
+        appendFileSection("vibrantpt_settings.json", g_State.vptSettingsPath, 200u);
+        appendFileSection("bedrocklod_settings.json", g_State.lodSettingsPath, 100u);
+        appendFileSection("vibrantpt_calibration.log", g_State.logsDir / L"vibrantpt_calibration.log", 120u);
+        appendFileSection("vibrantpt_hitch.log", g_State.logsDir / L"vibrantpt_hitch.log", 60u);
+        appendFileSection("bedrockinjector.log", g_State.logsDir / L"bedrockinjector.log", 120u);
+        appendFileSection("bedrockinjector_crash.log", g_State.logsDir / L"bedrockinjector_crash.log", 120u);
+
+        std::ofstream out(reportPath, std::ios::out | std::ios::trunc | std::ios::binary);
+        if (out.is_open()) {
+            const std::string content = full.str();
+            out.write(content.data(), static_cast<std::streamsize>(content.size()));
+        }
+    }
+
+    const bool copied = CopyUtf8ToClipboard(hwnd, redactedSummary);
+
+    // Pre-fill GitHub Issue URL safely within browser URL length limits (~4500 chars body)
+    std::string issueBody = redactedSummary;
+    if (issueBody.size() > 3600u) {
+        issueBody.resize(3600u);
+        issueBody += "\n```\n\n_(Truncated for URL limit — full Markdown summary is on your clipboard; press Ctrl+V or drag-drop the saved `.txt` report!)_\n";
+    }
+    const std::string issueTitle = "[Perf/Log Report] v" + g_State.installedVersion + " - " + primaryGpu;
+    const std::string issueUrl =
+        "https://github.com/" + g_State.updateRepo + "/issues/new?title=" +
+        UrlEncodeComponent(issueTitle) + "&body=" + UrlEncodeComponent(issueBody);
+
+    ShellExecuteW(hwnd, L"open", Utf8ToWide(issueUrl).c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+
+    AppendUnifiedLog(g_State.logsDir, "LAUNCHER", "INFO",
+                     "Generated redacted diagnostic report: " + WideToUtf8(reportPath.filename().wstring()));
+    SetDlgItemTextW(hwnd, kIdLblStatus, (L"Saved " + std::wstring(fname) + L" & opened GitHub issue.").c_str());
+
+    std::wstring dlg =
+        L"Redacted diagnostic report saved to:\n" + reportPath.wstring() +
+        L"\n\n• Pre-filled GitHub Issue opened in your browser (just click Submit!).\n" +
+        (copied ? L"• Full Markdown summary was also copied to your clipboard.\n" : L"") +
+        L"• Your Windows username has been automatically redacted.\n\n"
+        L"Would you like to open the logs folder to attach the full .txt report file?";
+    if (MessageBoxW(hwnd, dlg.c_str(), L"BedrockLauncher — Submit Logs", MB_YESNO | MB_ICONINFORMATION) == IDYES) {
+        const std::wstring selArg = L"/select,\"" + reportPath.wstring() + L"\"";
+        ShellExecuteW(hwnd, L"open", L"explorer.exe", selArg.c_str(), nullptr, SW_SHOWNORMAL);
+    }
+}
+
 LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
     case WM_CREATE: {
@@ -1390,8 +1679,9 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         addCtrl(L"BUTTON", L"Open Cache", BS_PUSHBUTTON, 140, 362, 114, 28, kIdBtnCache,  g_State.fontUi);
         addCtrl(L"BUTTON", L"Open Logs",  BS_PUSHBUTTON, 262, 362, 114, 28, kIdBtnLogs,   g_State.fontUi);
         addCtrl(L"BUTTON", L"Rescan",     BS_PUSHBUTTON, 384, 362, 114, 28, kIdBtnRescan, g_State.fontUi);
+        addCtrl(L"BUTTON", L"Submit Logs (Perf / Bug Report)", BS_PUSHBUTTON, 18, 396, 480, 28, kIdBtnSubmitLogs, g_State.fontBold);
 
-        addCtrl(L"STATIC", L"Ready.", 0, 18, 400, 480, 22, kIdLblStatus, g_State.fontUi);
+        addCtrl(L"STATIC", L"Ready.", 0, 18, 432, 480, 22, kIdLblStatus, g_State.fontUi);
 
         RefreshUiControls();
         // Non-blocking background GitHub Release check on startup
@@ -1456,6 +1746,8 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             ShellExecuteW(hwnd, L"open", g_State.lodCacheDir.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
         } else if (id == kIdBtnLogs) {
             ShellExecuteW(hwnd, L"open", g_State.logsDir.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+        } else if (id == kIdBtnSubmitLogs) {
+            HandleSubmitLogs(hwnd);
         } else if (id == kIdBtnSeeder) {
             const auto seederExe = g_State.lodDir / L"BedrockLOD-Seeder.exe";
             std::error_code ec;
@@ -1676,7 +1968,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR /*cmdLine*/, int nCmdShow)
     HWND hwnd = CreateWindowExW(
         0, wc.lpszClassName, L"BedrockLauncher — VibrantPT & BedrockLOD",
         WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
-        CW_USEDEFAULT, CW_USEDEFAULT, 532, 468,
+        CW_USEDEFAULT, CW_USEDEFAULT, 532, 504,
         nullptr, nullptr, hInst, nullptr
     );
     ShowWindow(hwnd, nCmdShow);
