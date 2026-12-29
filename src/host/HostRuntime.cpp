@@ -7,7 +7,9 @@
 //   - Zero MinHook collisions against VibrantPT.dll (priority 10) and BedrockLOD.dll (priority 20)
 
 #include "host/BedrockHostApiV1.h"
+#include "host/BedrockHostApiV3.h"
 #include "host/BlockVisualRegistry.h"
+#include "host/HostStageSuppressor.h"
 
 #include <MinHook.h>
 #include <Windows.h>
@@ -2970,6 +2972,22 @@ static const BedrockHostApiV1 g_HostApiTable = {
     &Api_EndSehProbe
 };
 
+uint32_t Api_SetPassSkipFlags(uint32_t mask) {
+    return HostStageSuppressor::Instance().SetPassSkipFlags(mask);
+}
+
+uint32_t Api_GetPassSkipFlags(void) {
+    return HostStageSuppressor::Instance().GetPassSkipFlags();
+}
+
+void Api_NotifyShadowPassState(uint32_t isShadowPass) {
+    HostStageSuppressor::Instance().NotifyShadowPassState(isShadowPass);
+}
+
+int32_t Api_GetSuppressedStageStats(BedrockHostStageStatsV3* outStats) {
+    return HostStageSuppressor::Instance().GetStats(outStats);
+}
+
 static const BedrockHostApiV2 g_HostApiV2Table = {
     sizeof(BedrockHostApiV2),
     BEDROCK_HOST_API_ABI_V2,
@@ -2983,6 +3001,16 @@ static const BedrockHostApiV2 g_HostApiV2Table = {
     &Api_LookupCutoutMaskId,
     &Api_NotifyActiveWorldPath,
     &Api_QueryLoadedChunkGridV2
+};
+
+static const BedrockHostApiV3 g_HostApiV3Table = {
+    sizeof(BedrockHostApiV3),
+    BEDROCK_HOST_API_ABI_V3,
+    &g_HostApiV2Table,
+    &Api_SetPassSkipFlags,
+    &Api_GetPassSkipFlags,
+    &Api_NotifyShadowPassState,
+    &Api_GetSuppressedStageStats
 };
 
 void RegistryLogCallback(const char* level, const char* msg) {
@@ -3031,8 +3059,17 @@ DWORD WINAPI HostInitThread(LPVOID) {
         installHook(g_Off.rvaEndGenDtor,    reinterpret_cast<void*>(&DetourEndGenDtor),    reinterpret_cast<void**>(&g_OrigEndGenDtor),    "TheEndGenerator::dtor");
         installHook(g_Off.rvaFlatGenCtor,   reinterpret_cast<void*>(&DetourFlatGenCtor),   reinterpret_cast<void**>(&g_OrigFlatGenCtor),   "FlatWorldGenerator::ctor");
         installHook(g_Off.rvaFlatGenDtor,   reinterpret_cast<void*>(&DetourFlatGenDtor),   reinterpret_cast<void**>(&g_OrigFlatGenDtor),   "FlatWorldGenerator::dtor");
+
+        // Phase 3: PE-key-guarded CPU render-stage suppression (BedrockHostApiV3)
+        HostStageSuppressor::Instance().Initialize(
+            g_Off.moduleBase,
+            g_Off.peKey,
+            &RegistryLogCallback,
+            &Api_BeginSehProbe,
+            &Api_EndSehProbe
+        );
     }
-    HostLogFmt("INFO", "=== BedrockInjector.dll Host Runtime ready (BedrockHostApiV1 + V2 + BlockVisualRegistry + All-Dim 3D Gen active) ===");
+    HostLogFmt("INFO", "=== BedrockInjector.dll Host Runtime ready (BedrockHostApiV1 + V2 + V3 + BlockVisualRegistry + All-Dim 3D Gen active) ===");
     return 0u;
 }
 
@@ -3059,6 +3096,17 @@ extern "C" __declspec(dllexport) const BedrockHostApiV2* BedrockInjector_QueryHo
         bedrockinjector::host::RegisterVehModRange(hLod, "BedrockLOD.dll");
     }
     return &bedrockinjector::host::g_HostApiV2Table;
+}
+
+extern "C" __declspec(dllexport) const BedrockHostApiV3* BedrockInjector_QueryHostApiV3(uint32_t abiVersion) {
+    if (abiVersion != BEDROCK_HOST_API_ABI_V3) return nullptr;
+    if (HMODULE hVpt = ::GetModuleHandleW(L"VibrantPT.dll")) {
+        bedrockinjector::host::RegisterVehModRange(hVpt, "VibrantPT.dll");
+    }
+    if (HMODULE hLod = ::GetModuleHandleW(L"BedrockLOD.dll")) {
+        bedrockinjector::host::RegisterVehModRange(hLod, "BedrockLOD.dll");
+    }
+    return &bedrockinjector::host::g_HostApiV3Table;
 }
 
 BOOL WINAPI DllMain(HINSTANCE hinst, DWORD reason, LPVOID reserved) {

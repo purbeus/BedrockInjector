@@ -221,8 +221,8 @@ def cmd_build(args) -> int:
     dir_copies: list[tuple[Path, Path]] = []
 
     if "injector" in targets:
-        print("[direct_dev] Building BedrockInjector (exe, launcher, dll)...")
-        res = run_cmd([str(XMAKE_EXE), "build", "BedrockInjector", "BedrockLauncher", "BedrockInjectorDll"], cwd=REPOS["injector"])
+        print("[direct_dev] Building BedrockInjector (exe, launcher, dll, proxy)...")
+        res = run_cmd([str(XMAKE_EXE), "build", "BedrockInjector", "BedrockLauncher", "BedrockInjectorDll", "BedrockProxyVersion"], cwd=REPOS["injector"])
         print(res.stdout.strip())
         rel = REPOS["injector"] / "build" / "windows" / "x64" / "release"
         built_bins.extend([
@@ -230,6 +230,8 @@ def cmd_build(args) -> int:
             (rel / "BedrockLauncher.exe", RUNTIME_DIR / "BedrockLauncher.exe", None),
             (rel / "BedrockInjector.dll", RUNTIME_DIR / "BedrockInjector.dll", "BedrockInjector_QueryHostApiV1"),
         ])
+        if (rel / "version.dll").is_file():
+            built_bins.append((rel / "version.dll", RUNTIME_DIR / "proxy" / "version.dll", "GetFileVersionInfoW"))
         for pdb_src, pdb_dst in [
             (rel / "BedrockInjector.pdb", RUNTIME_DIR / "BedrockInjector.pdb"),
             (rel / "BedrockLauncher.pdb", RUNTIME_DIR / "BedrockLauncher.pdb"),
@@ -306,6 +308,16 @@ def cmd_build(args) -> int:
             src_dll = vpt_stable / dll
             if not dst_dll.is_file() and src_dll.is_file():
                 safe_copy(src_dll, dst_dll)
+        for rel_cfg in (
+            "VibrantPT/offsets.json",
+            "VibrantPT/vibrantpt_biomes.json",
+            "VibrantPT/vibrantpt_clouds.json",
+            "BedrockLOD/offsets.json",
+        ):
+            dst_cfg = RUNTIME_DIR / rel_cfg
+            src_cfg = STABLE_RUNTIME_DIR / rel_cfg
+            if not dst_cfg.is_file() and src_cfg.is_file():
+                safe_copy(src_cfg, dst_cfg)
         manifest_dst = RUNTIME_DIR / "bedrock_mods.json"
         if not manifest_dst.is_file():
             manifest_dst.write_text(json.dumps(DEFAULT_MODS_MANIFEST, indent=2) + "\n", encoding="utf-8")

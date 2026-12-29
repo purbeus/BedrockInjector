@@ -22,6 +22,18 @@ namespace {
 constexpr wchar_t kMinecraftAumid[]  = L"Microsoft.MinecraftUWP_8wekyb3d8bbwe!Game";
 constexpr wchar_t kFallbackExePath[] = L"C:\\XboxGames\\Minecraft for Windows\\Content\\Minecraft.Windows.exe";
 
+const char* GetWineVersion() noexcept {
+    HMODULE hNtdll = GetModuleHandleW(L"ntdll.dll");
+    if (hNtdll == nullptr) return nullptr;
+    using FnWineGetVersion = const char*(__cdecl*)();
+    auto fn = reinterpret_cast<FnWineGetVersion>(GetProcAddress(hNtdll, "wine_get_version"));
+    return fn ? fn() : nullptr;
+}
+
+bool IsRunningUnderWine() noexcept {
+    return GetWineVersion() != nullptr;
+}
+
 std::wstring Utf8ToWide(const std::string& s) {
     if (s.empty()) return {};
     const int n = MultiByteToWideChar(CP_UTF8, 0, s.c_str(), static_cast<int>(s.size()), nullptr, 0);
@@ -174,7 +186,11 @@ int InjectSingleDll(HANDLE hProc, LPTHREAD_START_ROUTINE loadLibW, const std::ws
         return 8;
     }
     if (exitCode == 0u) {
-        std::fwprintf(stderr, L"[BedrockInjector] Remote LoadLibraryW returned NULL for %s (check AppContainer ACLs & logs\\)\n", fullDllPath.c_str());
+        if (IsRunningUnderWine()) {
+            std::fwprintf(stderr, L"[BedrockInjector] Remote LoadLibraryW returned NULL for %s (running under WineGDK; check logs\\ or use version.dll proxy loader)\n", fullDllPath.c_str());
+        } else {
+            std::fwprintf(stderr, L"[BedrockInjector] Remote LoadLibraryW returned NULL for %s (check AppContainer ACLs & logs\\)\n", fullDllPath.c_str());
+        }
         return 9;
     }
 
@@ -252,6 +268,14 @@ int wmain(int argc, wchar_t** argv) {
         return true;
     };
 
+    const bool runningUnderWine = IsRunningUnderWine();
+    if (runningUnderWine) {
+        const char* wv = GetWineVersion();
+        std::wprintf(L"[BedrockInjector] WineGDK detected (wine %S): skipping UWP AppContainer ACL/activation checks.\n",
+                     wv ? wv : "unknown");
+        AppendInjectorLog(logsDir, "INFO", std::string("WineGDK detected (wine ") + (wv ? wv : "unknown") + "); skipping UWP AppContainer checks");
+    }
+
     if (!explicitDlls.empty()) {
         for (const auto& d : explicitDlls) {
             if (!resolveAndPush(std::filesystem::path(d))) return 1;
@@ -270,7 +294,14 @@ int wmain(int argc, wchar_t** argv) {
             }
             std::filesystem::path dllPath = std::filesystem::path(Utf8ToWide(mod.dllRelPath));
             if (dllPath.is_relative()) dllPath = baseDir / dllPath;
-            if (!resolveAndPush(dllPath)) return 1;
+            if (!resolveAndPush(dllPath)) {
+                if (runningUnderWine) {
+                    std::wprintf(L"[BedrockInjector] WineGDK: skipping absent optional mod '%S' (%s).\n",
+                                 mod.name.c_str(), dllPath.c_str());
+                    continue;
+                }
+                return 1;
+            }
         }
     }
 
@@ -283,54 +314,91 @@ int wmain(int argc, wchar_t** argv) {
     if (launchMode || (waitMode && !nowaitMode)) {
         const std::vector<DWORD> initialPids = FindMinecraftPids();
         if (launchMode) {
-            const HRESULT comHr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
-            const bool comInitOk = SUCCEEDED(comHr);
-            std::wprintf(L"[BedrockInjector] Launching Minecraft for Windows (AUMID=%s)...\n", kMinecraftAumid);
-
             bool launched = false;
             DWORD launchedPid = 0u;
 
-            IApplicationActivationManager* pAam = nullptr;
-            HRESULT hr = CoCreateInstance(
-                CLSID_ApplicationActivationManager, nullptr, CLSCTX_INPROC_SERVER,
-                IID_IApplicationActivationManager, reinterpret_cast<void**>(&pAam)
-            );
-            if (SUCCEEDED(hr) && pAam != nullptr) {
-                hr = pAam->ActivateApplication(kMinecraftAumid, nullptr, AO_NONE, &launchedPid);
-                pAam->Release();
-                if (SUCCEEDED(hr)) {
-                    launched = true;
-                    std::wprintf(L"[BedrockInjector] Launch succeeded via ActivateApplication (pid=%lu)\n", launchedPid);
-                } else {
-                    std::fwprintf(stderr, L"[BedrockInjector] ActivateApplication failed (hr=0x%08lX), trying explorer.exe...\n", hr);
+            if (runningUnderWine) {
+                // WineGDK / BedrockOnLinux: skip UWP IApplicationActivationManager & shell:AppsFolder cleanly;
+                // launch Minecraft.Windows.exe directly via CreateProcessW if found.
+                std::vector<std::filesystem::path> wineExeCands;
+                wchar_t envExe[MAX_PATH]{};
+                if (GetEnvironmentVariableW(L"BEDROCK_EXE_PATH", envExe, MAX_PATH) > 0u) {
+                    wineExeCands.emplace_back(envExe);
                 }
-            }
-
-            if (!launched) {
-                const std::wstring appsFolderArg = std::wstring(L"shell:AppsFolder\\") + kMinecraftAumid;
-                HINSTANCE shRes = ShellExecuteW(nullptr, L"open", L"explorer.exe", appsFolderArg.c_str(), nullptr, SW_SHOWNORMAL);
-                if (reinterpret_cast<INT_PTR>(shRes) > 32) {
-                    launched = true;
-                    std::wprintf(L"[BedrockInjector] Launch succeeded via explorer.exe shell:AppsFolder\n");
+                wineExeCands.push_back(exeDir / L"Minecraft.Windows.exe");
+                if (exeDir.has_parent_path()) {
+                    wineExeCands.push_back(exeDir.parent_path() / L"Minecraft.Windows.exe");
                 }
-            }
+                wineExeCands.emplace_back(kFallbackExePath);
 
-            if (!launched && GetFileAttributesW(kFallbackExePath) != INVALID_FILE_ATTRIBUTES) {
-                STARTUPINFOW si{}; si.cb = sizeof(si); PROCESS_INFORMATION pi{};
-                if (CreateProcessW(kFallbackExePath, nullptr, nullptr, nullptr, FALSE, 0, nullptr,
-                                   L"C:\\XboxGames\\Minecraft for Windows\\Content", &si, &pi)) {
-                    launched = true;
-                    launchedPid = pi.dwProcessId;
-                    CloseHandle(pi.hThread);
-                    CloseHandle(pi.hProcess);
-                    std::wprintf(L"[BedrockInjector] Launch succeeded via CreateProcessW (pid=%lu)\n", launchedPid);
+                for (const auto& cand : wineExeCands) {
+                    if (GetFileAttributesW(cand.c_str()) == INVALID_FILE_ATTRIBUTES) continue;
+                    STARTUPINFOW si{}; si.cb = sizeof(si); PROCESS_INFORMATION pi{};
+                    const std::wstring workDir = cand.parent_path().wstring();
+                    if (CreateProcessW(cand.c_str(), nullptr, nullptr, nullptr, FALSE, 0, nullptr,
+                                       workDir.empty() ? nullptr : workDir.c_str(), &si, &pi)) {
+                        launched = true;
+                        launchedPid = pi.dwProcessId;
+                        CloseHandle(pi.hThread);
+                        CloseHandle(pi.hProcess);
+                        std::wprintf(L"[BedrockInjector] WineGDK launch succeeded via CreateProcessW: %s (pid=%lu)\n",
+                                     cand.c_str(), launchedPid);
+                        break;
+                    }
                 }
-            }
+                if (!launched) {
+                    std::fwprintf(stderr,
+                        L"[BedrockInjector] WineGDK: Minecraft.Windows.exe not found for --launch. "
+                        L"Set BEDROCK_EXE_PATH, use --wait, or deploy version.dll proxy loader (WINEDLLOVERRIDES=\"version=n,b\").\n");
+                    return 10;
+                }
+            } else {
+                const HRESULT comHr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+                const bool comInitOk = SUCCEEDED(comHr);
+                std::wprintf(L"[BedrockInjector] Launching Minecraft for Windows (AUMID=%s)...\n", kMinecraftAumid);
 
-            if (comInitOk) CoUninitialize();
-            if (!launched) {
-                std::fwprintf(stderr, L"[BedrockInjector] All launch methods failed for AUMID=%s\n", kMinecraftAumid);
-                return 10;
+                IApplicationActivationManager* pAam = nullptr;
+                HRESULT hr = CoCreateInstance(
+                    CLSID_ApplicationActivationManager, nullptr, CLSCTX_INPROC_SERVER,
+                    IID_IApplicationActivationManager, reinterpret_cast<void**>(&pAam)
+                );
+                if (SUCCEEDED(hr) && pAam != nullptr) {
+                    hr = pAam->ActivateApplication(kMinecraftAumid, nullptr, AO_NONE, &launchedPid);
+                    pAam->Release();
+                    if (SUCCEEDED(hr)) {
+                        launched = true;
+                        std::wprintf(L"[BedrockInjector] Launch succeeded via ActivateApplication (pid=%lu)\n", launchedPid);
+                    } else {
+                        std::fwprintf(stderr, L"[BedrockInjector] ActivateApplication failed (hr=0x%08lX), trying explorer.exe...\n", hr);
+                    }
+                }
+
+                if (!launched) {
+                    const std::wstring appsFolderArg = std::wstring(L"shell:AppsFolder\\") + kMinecraftAumid;
+                    HINSTANCE shRes = ShellExecuteW(nullptr, L"open", L"explorer.exe", appsFolderArg.c_str(), nullptr, SW_SHOWNORMAL);
+                    if (reinterpret_cast<INT_PTR>(shRes) > 32) {
+                        launched = true;
+                        std::wprintf(L"[BedrockInjector] Launch succeeded via explorer.exe shell:AppsFolder\n");
+                    }
+                }
+
+                if (!launched && GetFileAttributesW(kFallbackExePath) != INVALID_FILE_ATTRIBUTES) {
+                    STARTUPINFOW si{}; si.cb = sizeof(si); PROCESS_INFORMATION pi{};
+                    if (CreateProcessW(kFallbackExePath, nullptr, nullptr, nullptr, FALSE, 0, nullptr,
+                                       L"C:\\XboxGames\\Minecraft for Windows\\Content", &si, &pi)) {
+                        launched = true;
+                        launchedPid = pi.dwProcessId;
+                        CloseHandle(pi.hThread);
+                        CloseHandle(pi.hProcess);
+                        std::wprintf(L"[BedrockInjector] Launch succeeded via CreateProcessW (pid=%lu)\n", launchedPid);
+                    }
+                }
+
+                if (comInitOk) CoUninitialize();
+                if (!launched) {
+                    std::fwprintf(stderr, L"[BedrockInjector] All launch methods failed for AUMID=%s\n", kMinecraftAumid);
+                    return 10;
+                }
             }
             if (launchedPid != 0u && IsMinecraftProcessPid(launchedPid)) {
                 targetPid = launchedPid;

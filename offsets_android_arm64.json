@@ -1,0 +1,143 @@
+{
+  "schema_version": 2,
+  "platform": "android_arm64",
+  "binary": "libminecraftpe.so",
+  "notes": [
+    "Android ARM64 (aarch64) & Linux mcpelauncher ELF manifest for libminecraftpe.so.",
+    "Hard Invariant: never populate unverified hardcoded RVAs. Resolution tries ELF .dynsym/dlsym first,",
+    "then AOB signature scan once verified via offline readelf/objdump disassembly of the target APK."
+  ],
+  "world_paths": {
+    "android_scoped": "/sdcard/Android/data/com.mojang.minecraftpe/files/games/com.mojang/minecraftWorlds",
+    "android_legacy": "/sdcard/games/com.mojang/minecraftWorlds",
+    "android_emulated": "/storage/emulated/0/games/com.mojang/minecraftWorlds",
+    "android_internal": "/data/user/0/com.mojang.minecraftpe/files/games/com.mojang/minecraftWorlds",
+    "linux_mcpelauncher": "$XDG_DATA_HOME/mcpelauncher/games/com.mojang/minecraftWorlds",
+    "linux_mcpelauncher_flatpak": "$HOME/.var/app/io.mrarm.mcpelauncher/data/mcpelauncher/games/com.mojang/minecraftWorlds"
+  },
+  "egl_gles_hooks": {
+    "eglSwapBuffers": {
+      "library": "libEGL.so",
+      "symbol": "eglSwapBuffers"
+    },
+    "glBindFramebuffer": {
+      "library": "libGLESv3.so",
+      "symbol": "glBindFramebuffer"
+    },
+    "glFramebufferTexture2D": {
+      "library": "libGLESv3.so",
+      "symbol": "glFramebufferTexture2D"
+    }
+  },
+  "versions": {
+    "android_arm64_template_1.26.x": {
+      "version_name": "1.26.x (ARM64 ELF template — audit target APK before setting verified=true)",
+      "build_id_sha1": null,
+      "verified": false,
+      "symbols": {
+        "LevelRendererCamera::render": {
+          "elf_symbol": "_ZN19LevelRendererCamera6renderER13BaseActorRenderContextRK15ViewRenderObject",
+          "alt_symbols": [
+            "_ZN19LevelRendererCamera6renderER17ScreenContextR15ViewRenderObject"
+          ],
+          "rva": null,
+          "aob_arm64": "PENDING_OFFLINE_ELF_AUDIT"
+        },
+        "LevelRendererCamera::preRenderUpdate": {
+          "elf_symbol": "_ZN19LevelRendererCamera15preRenderUpdateER13ScreenContextR16LevelRenderPreRenderUpdateParameters",
+          "alt_symbols": [],
+          "rva": null,
+          "aob_arm64": "PENDING_OFFLINE_ELF_AUDIT"
+        },
+        "Dimension::getDimensionId": {
+          "elf_symbol": "_ZNK9Dimension14getDimensionIdEv",
+          "alt_symbols": [],
+          "rva": null,
+          "aob_arm64": "PENDING_OFFLINE_ELF_AUDIT"
+        },
+        "Dimension::getChunkSource": {
+          "elf_symbol": "_ZNK9Dimension14getChunkSourceEv",
+          "alt_symbols": [],
+          "rva": null,
+          "aob_arm64": "PENDING_OFFLINE_ELF_AUDIT"
+        },
+        "ChunkSource::getExistingChunk": {
+          "elf_symbol": "_ZN11ChunkSource16getExistingChunkERK8ChunkPos",
+          "alt_symbols": [],
+          "rva": null,
+          "aob_arm64": "PENDING_OFFLINE_ELF_AUDIT"
+        },
+        "OverworldGeneratorMultinoise::ctor": {
+          "elf_symbol": "_ZN28OverworldGeneratorMultinoiseC2ER9DimensionjPK5Block",
+          "alt_symbols": [
+            "_ZN28OverworldGeneratorMultinoiseC1ER9DimensionjPK5Block"
+          ],
+          "rva": null,
+          "aob_arm64": "PENDING_OFFLINE_ELF_AUDIT"
+        },
+        "OverworldGeneratorMultinoise::dtor": {
+          "elf_symbol": "_ZN28OverworldGeneratorMultinoiseD2Ev",
+          "alt_symbols": [
+            "_ZN28OverworldGeneratorMultinoiseD0Ev"
+          ],
+          "rva": null,
+          "aob_arm64": "PENDING_OFFLINE_ELF_AUDIT"
+        },
+        "OverworldGeneratorMultinoise::getPreliminarySurfaceLevel": {
+          "elf_symbol": "_ZNK28OverworldGeneratorMultinoise26getPreliminarySurfaceLevelE15DividedPos2dILi4EE",
+          "alt_symbols": [],
+          "rva": null,
+          "aob_arm64": "PENDING_OFFLINE_ELF_AUDIT"
+        },
+        "OverworldGeneratorMultinoise::prepareHeights": {
+          "elf_symbol": "_ZN28OverworldGeneratorMultinoise14prepareHeightsER11BlockVolumeRK8ChunkPosb",
+          "alt_symbols": [],
+          "rva": null,
+          "aob_arm64": "PENDING_OFFLINE_ELF_AUDIT"
+        },
+        "OverworldGeneratorMultinoise::getBiomeSource": {
+          "elf_symbol": "_ZNK28OverworldGeneratorMultinoise14getBiomeSourceEv",
+          "alt_symbols": [],
+          "rva": null,
+          "aob_arm64": "PENDING_OFFLINE_ELF_AUDIT"
+        },
+        "ClimateParameters::sampleTargetPoint": {
+          "elf_symbol": "_ZNK17ClimateParameters17sampleTargetPointEiii",
+          "alt_symbols": [],
+          "rva": null,
+          "aob_arm64": "PENDING_OFFLINE_ELF_AUDIT"
+        },
+        "BiomeRTree::search": {
+          "elf_symbol": "_ZNK10BiomeRTree6searchERK11TargetPointRNS_4HintE",
+          "alt_symbols": [
+            "_ZNK12ClimateUtils5RTreeIPK5BiomeE6searchERK11TargetPointRNS3_4HintE"
+          ],
+          "rva": null,
+          "aob_arm64": "PENDING_OFFLINE_ELF_AUDIT"
+        }
+      },
+      "structs": {
+        "cameraViewMatrixOffset": null,
+        "cameraProjMatrixOffset": null,
+        "cameraPosOffset": null,
+        "dimLevel": null,
+        "dimChunkSource": null,
+        "dimWorldGenerator": null,
+        "dimGetDimIdVidx": null,
+        "csGetExistingChunkVidx": null,
+        "lcMin": null,
+        "lcMax": null,
+        "lcSubChunks": null,
+        "lcSubChunkSize": null,
+        "scBlocksReadPtr": null,
+        "wgPrepareHeightsVidx": null,
+        "wgGetBiomeSourceVidx": null,
+        "biomeSrcClimatePtr": null,
+        "biomeSrcRTreeRoot": null,
+        "rtreeNodeBiomePtr": null,
+        "biomeIdOffset": null,
+        "biomeNameOffset": null
+      }
+    }
+  }
+}

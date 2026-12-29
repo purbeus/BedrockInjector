@@ -37,6 +37,7 @@ target("BedrockInjectorDll")
     add_files(
         "src/host/HostRuntime.cpp",
         "src/host/BlockVisualRegistry.cpp",
+        "src/host/HostStageSuppressor.cpp",
         "third_party/minhook/src/buffer.c",
         "third_party/minhook/src/hook.c",
         "third_party/minhook/src/trampoline.c",
@@ -48,3 +49,16 @@ target("BedrockInjectorDll")
     add_shflags("/PDB:build/windows/x64/release/BedrockInjector.dll.pdb", {force = true})
     add_defines("UNICODE", "_UNICODE", "NOMINMAX", "WIN32_LEAN_AND_MEAN")
     add_syslinks("user32", "advapi32", "ole32", "windowscodecs")
+
+-- Optional WineGDK / BedrockOnLinux (Steam Deck) version.dll proxy loader
+target("BedrockProxyVersion")
+    set_kind("shared")
+    set_basename("version")
+    set_toolchains("clang-cl")
+    set_symbols("debug")
+    add_files("src/proxy/ProxyLoader.cpp")
+    add_includedirs("src")
+    add_cxxflags("/EHa", "/utf-8", "-W4", "-Wno-unused-parameter", "-Wno-missing-field-initializers", {force = true})
+    add_shflags("/PDB:build/windows/x64/release/version_proxy.pdb", {force = true})
+    add_defines("UNICODE", "_UNICODE", "NOMINMAX", "WIN32_LEAN_AND_MEAN")
+    add_syslinks("kernel32", "user32")
