@@ -3,9 +3,11 @@
 Unified audit collector for BedrockInjector + VibrantPT + BedrockLOD.
 Writes a comprehensive diagnostics packet to BedrockInjector/docs/audits/bedrock_audit_latest.txt.
 """
+import argparse
 import csv
 import math
 import os
+import re
 import subprocess
 from collections import Counter
 from pathlib import Path
@@ -236,10 +238,64 @@ def grep_src(path: Path, needles, ctx: int = 4, max_hits: int = 24) -> None:
                 break
 
 
+def dump_key_telemetry_summary(u_lines: list[str] | None, cal_lines: list[str] | None) -> None:
+    add("")
+    add("=== KEY TELEMETRY & ACTIVE GAMEPLAY SUMMARY ===")
+    all_lines: list[str] = []
+    if u_lines:
+        all_lines.extend(u_lines)
+    if cal_lines:
+        all_lines.extend(cal_lines)
+    if not all_lines:
+        add("(no telemetry lines)")
+        return
+
+    for tag in ("[VPT_HW]", "[PRESENT_PACE]", "[VPT_SETTINGS]", "[SimpleFrontend]", "[TERRAIN_ATLAS]", "[HostStageV3]", "[CUTOUT_ATLAS]", "[StandaloneSF]", "[StandaloneVV]", "[RD_MODE]"):
+        hits = [ln for ln in all_lines if tag in ln]
+        if hits:
+            show = hits[-3:] if tag in ("[VPT_SETTINGS]", "[TERRAIN_ATLAS]", "[HostStageV3]", "[CUTOUT_ATLAS]") else hits[-2:]
+            for ln in show:
+                add(f"  {ln}")
+
+    # Active Gameplay [VPT_PERF]: explicitly separate real gameplay (p50 < 80 ms) from unfocused Low Power State
+    perf_all = [ln for ln in all_lines if "[VPT_PERF]" in ln]
+    perf_idle = [ln for ln in all_lines if "[VPT_PERF_IDLE]" in ln]
+    p50_re = re.compile(r"p50=([0-9]+(?:\.[0-9]+)?)")
+    active_perf = []
+    filtered_low_power = len(perf_idle)
+    for ln in perf_all:
+        m = p50_re.search(ln)
+        if m:
+            try:
+                if float(m.group(1)) >= 80.0:
+                    filtered_low_power += 1
+                    continue
+            except ValueError:
+                pass
+        active_perf.append(ln)
+    add(f"--- ACTIVE GAMEPLAY [VPT_PERF] (last 10 of {len(active_perf)} active; filtered_low_power={filtered_low_power}) ---")
+    for ln in active_perf[-10:]:
+        add(f"  {ln}")
+
+    hstats = [ln for ln in all_lines if "[HorizonStats]" in ln]
+    if hstats:
+        add(f"--- RECENT [HorizonStats] (last 8 of {len(hstats)}) ---")
+        for ln in hstats[-8:]:
+            add(f"  {ln}")
+
+
 def main() -> int:
-    OUT_DIR.mkdir(parents=True, exist_ok=True)
+    global RT_DIR, OUT_PATH
+    ap = argparse.ArgumentParser(description="Collect unified BedrockInjector + VibrantPT + BedrockLOD diagnostics.")
+    ap.add_argument("--runtime-dir", default=str(RT_DIR), help="Runtime directory containing logs/ and bedrock_mods.json")
+    ap.add_argument("--out", default=str(OUT_PATH), help="Output audit report path")
+    args = ap.parse_args()
+    RT_DIR = Path(args.runtime_dir).resolve()
+    OUT_PATH = Path(args.out).resolve()
+    OUT_PATH.parent.mkdir(parents=True, exist_ok=True)
     lines.clear()
     lines.append("=== BEDROCKINJECTOR + VIBRANTPT + BEDROCKLOD UNIFIED AUDIT ===")
+    lines.append(f"runtime_dir={RT_DIR}")
 
     add("")
     add("--- 1. UNIFIED RUNTIME LOGS, CRASH LOGS, HITCH DIGEST & CONFIGS ---")
@@ -248,6 +304,7 @@ def main() -> int:
     logs_dir = RT_DIR / "logs"
     if logs_dir.is_dir():
         unified_log = logs_dir / "bedrockinjector.log"
+        cal_log = logs_dir / "vibrantpt_calibration.log"
         unified_mtime = 0.0
         try:
             if unified_log.is_file():
@@ -255,22 +312,23 @@ def main() -> int:
         except OSError:
             pass
 
-        # Read bedrockinjector.log once and highlight [HostGenParity] / SampleGrid OK lines at top
-        u_lines: list[str] | None = None
-        if unified_log.is_file():
-            u_lines = safe_read_lines(unified_log)
-            if u_lines:
-                parity_hits = [ln for ln in u_lines if ("[HostGenParity]" in ln or "SampleGrid OK" in ln or "World switched:" in ln)]
-                if parity_hits:
-                    add("")
-                    add("=== HOST WORLDGEN PARITY & WORLD TRANSITIONS ===")
-                    lines.extend(parity_hits[:40])
+        # Read bedrockinjector.log & vibrantpt_calibration.log once so key telemetry is ALWAYS preserved
+        u_lines: list[str] | None = safe_read_lines(unified_log) if unified_log.is_file() else None
+        cal_lines: list[str] | None = safe_read_lines(cal_log) if cal_log.is_file() else None
+        dump_key_telemetry_summary(u_lines, cal_lines)
+
+        if u_lines:
+            parity_hits = [ln for ln in u_lines if ("[HostGenParity]" in ln or "SampleGrid OK" in ln or "World switched:" in ln)]
+            if parity_hits:
+                add("")
+                add("=== HOST WORLDGEN PARITY & WORLD TRANSITIONS ===")
+                lines.extend(parity_hits[:40])
 
         # Unified logs first
         dump_text_smart(unified_log, 100, 260, include_warn_err=True, preloaded=u_lines)
         dump_text_smart(logs_dir / "bedrockinjector_crash.log", 120, 120)
         dump_hitch_digest(logs_dir / "vibrantpt_hitch.log")
-        dump_calibration_summary(logs_dir / "vibrantpt_calibration.log")
+        dump_calibration_summary(cal_log)
         # Settings JSONs & any standalone fallback logs (omit obsolete legacy logs older than bedrockinjector.log)
         handled = {"bedrockinjector.log", "bedrockinjector_crash.log", "vibrantpt_hitch.log", "vibrantpt_calibration.log"}
         legacy_dups = {"bedrocklod.log", "vibrantpt_standalone.log", "bedrockinjector_host.log", "bedrocklod_crash.log", "vibrantpt_crash.log"}
