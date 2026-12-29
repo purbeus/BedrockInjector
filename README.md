@@ -1,56 +1,49 @@
-# BedrockInjector
+# BedrockInjector (`v1.1.12`)
 
-Shared native multi-mod CLI injector (`BedrockInjector.exe`), Win32 GUI launcher (`BedrockLauncher.exe`), and shared host runtime DLL (`BedrockInjector.dll`) for retail **Minecraft Bedrock `1.26.7101.0`** (PE key `6B1C57C1_149EE000`).
+Shared native multi-mod CLI injector (`BedrockInjector.exe`), Win32 GUI launcher (`BedrockLauncher.exe`), and priority-5 shared host runtime (`BedrockInjector.dll`) for retail **Minecraft Bedrock `1.26.7101.0`** (`6B1C57C1_149EE000`).
 
-**Runtime Prerequisite:** Windows 10/11 x64 + **Microsoft Visual C++ 2015–2022 x64 Redistributable** (all native binaries are built with `/MD` and `/EHa`).
+- **Toolchain & Runtime:** `clang-cl` C++20 (`/MD`, `/EHa`, release `.pdb`), Windows 10/11 x64 + **VC++ 2015–2022 x64 Redistributable**.
+- **Sibling Repos (`C:\Users\kaize\Documents\Projects\`):**
+  - `BedrockInjector` — Host runtime (`BedrockInjector.dll`, `priority: 5`), CLI injector, Win32 launcher, auto-updater (`purbeus/BedrockInjector`), dev/release automation (`tools/`).
+  - `VibrantPT` — Native DXR 1.1 path-tracing engine (`VibrantPT.dll`, `priority: 10`) + built-in `DitherTracer` Style Pack.
+  - `BedrockLOD` — Far-horizon LOD terrain mod (`BedrockLOD.dll`, `priority: 20` + offline `BedrockLOD-Seeder.exe`).
 
-## Ecosystem Repositories
+## Shared Host Runtime (`BedrockInjector.dll`)
+- Exports `BedrockHost_QueryApiV1(uint32_t)` ([BedrockHostApiV1.h](src/host/BedrockHostApiV1.h), byte-identical across all 3 repos).
+- **World & Generator Access (`HostRuntime.cpp`):** Captures active world folder path, `LevelData`, dimension IDs, and thread-safe `WorldGenerator` terrain queries (including `FlatWorldGenerator::mPrototypeBlocks` and Overworld/Nether/End generators).
+- **Canonical Block Visual Registry (`BlockVisualRegistry.{h,cpp}`):** Single cross-repo source of truth for resource-pack block textures, biome tints, emissive/cutout classifications, and 16×16 WIC alpha cutout masks (safe copy-out buffer API shared by `VibrantPT` and `BedrockLOD`).
 
-- **[BedrockInjector](../BedrockInjector)** — Shared Host API runtime (`BedrockInjector.dll`), multi-mod CLI injector, Win32 launcher, manifest manager, AppContainer ACL repair, and startup health monitor.
-- **[VibrantPT](../VibrantPT)** — Standalone native DXR 1.1 path-tracing engine (`VibrantPT.dll`, with `DitherTracer` drop-in Style Pack).
-- **[BedrockLOD](../BedrockLOD)** — Standalone far-horizon LOD terrain mod (`BedrockLOD.dll` + offline `BedrockLOD-Seeder.exe`) with Distant Simple Shadows, live client RAM chunk capture, and live-safe LevelDB seeding.
-
-## Unified Staging Layout (`BedrockRuntime/`)
+## Deterministic Load Order & Staging Layout (`BedrockRuntime/`)
 
 ```text
 BedrockRuntime\              # icacls *S-1-15-2-1:(OI)(CI)(RX)
-├── BedrockLauncher.exe
-├── BedrockInjector.exe
-├── BedrockInjector.dll      # Shared Host API (priority 5) + BedrockInjectorDll.pdb
-├── offsets.json             # Host offsets for 1.26.7101.0 (6B1C57C1_149EE000)
-├── bedrock_mods.json
+├── BedrockLauncher.exe      # Win32 GUI + --silent auto-update & ACL check
+├── BedrockInjector.exe      # CLI multi-mod injector (priority 5 -> 10 -> 20)
+├── BedrockInjector.dll      # Shared Host API (priority 5) + offsets.json
+├── bedrock_mods.json        # Enabled mod manifest
 ├── logs\                    # icacls *S-1-15-2-1:(OI)(CI)(M)
 ├── lod_cache\               # icacls *S-1-15-2-1:(OI)(CI)(M)
-├── VibrantPT\               # VibrantPT.dll, .pdb, offsets.json, Streamline DLLs, packs\, sdk\
-└── BedrockLOD\              # BedrockLOD.dll, .pdb, BedrockLOD-Seeder.exe, offsets.json
+├── VibrantPT\               # VibrantPT.dll, offsets.json, Streamline DLLs, packs\, sdk\
+└── BedrockLOD\              # BedrockLOD.dll, BedrockLOD-Seeder.exe, offsets.json
 ```
 
-## Deterministic Load Order (`bedrock_mods.json`)
+Load order via `CreateRemoteThread(LoadLibraryW)` (verifying `HMODULE != 0` at each step):
+1. `BedrockInjector.dll` (`5`) -> Host API + `BlockVisualRegistry`.
+2. `VibrantPT.dll` (`10`) -> RenderDragon D3D12 splice + `VibrantPT_QueryInteropV1`.
+3. `BedrockLOD.dll` (`20`) -> Co-loaded interop with `VibrantPT` (zero competing D3D12/ImGui hooks) or standalone Vibrant Visuals hook when `VibrantPT` is disabled.
 
-Enabled mods are injected in ascending `priority` order (**`5 -> 10 -> 20`**) via `CreateRemoteThread(LoadLibraryW)`, verifying remote `HMODULE != 0` before injecting the next module:
-1. **`BedrockInjector`** (`priority: 5`) — Loads `BedrockInjector.dll` first, exposes `BedrockHost_QueryApiV1` (`BedrockHostApiV1.h`), world metadata, and lock-free `WorldGenerator` terrain sampling.
-2. **`VibrantPT`** (`priority: 10`) — Installs passive D3D12 / RenderDragon splice, streams live `LevelChunk` snapshots, & exposes `VibrantPT_QueryInteropV1` (`BedrockModInteropV1.h`).
-3. **`BedrockLOD`** (`priority: 20`) — Detects `BedrockInjector.dll` + `VibrantPT.dll` via `GetModuleHandleW` for zero-collision C-ABI interop, or activates standalone Vibrant Visuals `CMD[70]` splice when `VibrantPT` is disabled.
-
-## CLI Usage
+## CLI & Dev Automation
 
 ```powershell
-# Launch Minecraft Bedrock and inject all enabled mods from bedrock_mods.json (default 60s timeout)
+# Build all 3 repos, run ABI + dumpbin checks, stage to BedrockRuntime\, repair ACLs
+python tools/direct_dev.py build all
+
+# Commit & push all 3 repos on main
+python tools/direct_dev.py git-sync "vX.Y.Z: summary"
+
+# Launch via CLI or silent GUI launcher
 .\BedrockInjector.exe --launch --manifest .\bedrock_mods.json
-
-# Inject specific DLLs in explicit order into an already-running or launching instance (default 120s timeout)
-.\BedrockInjector.exe --wait --dll .\BedrockInjector.dll --dll .\VibrantPT\VibrantPT.dll --dll .\BedrockLOD\BedrockLOD.dll
-
-# Silent launch via GUI launcher (auto-updates offsets & checks AppContainer ACLs)
 .\BedrockLauncher.exe --silent
 ```
 
-## Building & Audit
-
-```powershell
-xmake f -p windows -a x64 -m release -y
-xmake build
-```
-
-- Ecosystem security, GPU lifetime & reliability audit: [docs/AUDIT_ECOSYSTEM_v1.0.md](docs/AUDIT_ECOSYSTEM_v1.0.md)
-
+- Release & packaging pipeline: [docs/RELEASE_PROCESS.md](docs/RELEASE_PROCESS.md)
