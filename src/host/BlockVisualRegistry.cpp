@@ -22,7 +22,7 @@ namespace {
 constexpr uint32_t kMaxCutoutMasks = 2048u;
 constexpr uint32_t kWordsPerMask   = 8u;
 constexpr uint32_t kBlockTileSize  = 16u;
-constexpr uint32_t kMaxBlockTiles  = 2048u; // D3D12_REQ_TEXTURE2D_ARRAY_AXIS_DIMENSION
+constexpr uint32_t kMaxBlockTiles  = 8192u; // Packed into 64-col 2D tiled atlas (up to 1024x2048 = 8192 tiles; zero truncation!)
 
 std::string ToLowerAscii(std::string_view s) {
     std::string out;
@@ -952,6 +952,8 @@ void BlockVisualRegistry::RebuildSync(const std::filesystem::path& worldDir) noe
                 outTint = 2u;
             }
         } else if (name == "short_grass" || name == "tall_grass" || name == "tallgrass" ||
+                   name == "double_plant_grass_top" || name == "double_plant_grass_bottom" ||
+                   name == "double_plant_fern_top" || name == "double_plant_fern_bottom" ||
                    name == "fern" || name == "large_fern" || name == "vine" || name == "sugar_cane" || name == "reeds") {
             outTint = isPreColoredTexture(topRgb24) ? 0u : 1u;
             outFlags = static_cast<uint8_t>(BEDROCK_SPAN_FLAG_SOLID | BEDROCK_SPAN_FLAG_FOLIAGE);
@@ -982,11 +984,16 @@ void BlockVisualRegistry::RebuildSync(const std::filesystem::path& worldDir) noe
         if (botM.hasMers)  f |= BEDROCK_TILE_FLAG_BOTTOM_MERS;
         if (tintMode != 0u) {
             f |= BEDROCK_TILE_FLAG_TINT_TOP;
-            if (!isGrassSide && !isPreColoredTexture(sideM.avgRgb24)) {
+            if (isGrassSide) {
+                // Retail grass_side.tga uses alpha=255 on grayscale grass rim and alpha=0 on brown dirt!
+                if (sideM.hasCutout) {
+                    f |= BEDROCK_TILE_FLAG_ALPHA_TINT_SIDE;
+                }
+            } else if (!isPreColoredTexture(sideM.avgRgb24)) {
                 f |= BEDROCK_TILE_FLAG_TINT_SIDE;
             }
         }
-        if (topM.hasCutout || sideM.hasCutout) f |= BEDROCK_TILE_FLAG_ALPHA_CUTOUT;
+        if (!isGrassSide && (topM.hasCutout || sideM.hasCutout)) f |= BEDROCK_TILE_FLAG_ALPHA_CUTOUT;
         bt.flags = f;
         return bt;
     };
@@ -1063,6 +1070,25 @@ void BlockVisualRegistry::RebuildSync(const std::filesystem::path& worldDir) noe
     copyAlias("chiseled_stone_bricks", "stonebrick_carved");
     copyAlias("short_grass", "tallgrass");
     copyAlias("tall_grass", "double_plant_grass_bottom");
+    copyAlias("tall_grass_top", "double_plant_grass_top");
+    copyAlias("tall_grass_bottom", "double_plant_grass_bottom");
+    copyAlias("large_fern", "double_plant_fern_bottom");
+    copyAlias("large_fern_top", "double_plant_fern_top");
+    copyAlias("large_fern_bottom", "double_plant_fern_bottom");
+    copyAlias("double_plant_sunflower_top", "double_plant_sunflower_front");
+    copyAlias("sunflower_top", "double_plant_sunflower_front");
+    copyAlias("sunflower_bottom", "double_plant_sunflower_bottom");
+    copyAlias("lilac_top", "double_plant_syringa_top");
+    copyAlias("lilac_bottom", "double_plant_syringa_bottom");
+    copyAlias("rose_bush_top", "double_plant_rose_top");
+    copyAlias("rose_bush_bottom", "double_plant_rose_bottom");
+    copyAlias("peony_top", "double_plant_paeonia_top");
+    copyAlias("peony_bottom", "double_plant_paeonia_bottom");
+    copyAlias("oak_door_top", "door_wood_upper");
+    copyAlias("oak_door_bottom", "door_wood_lower");
+    copyAlias("wooden_door_top", "door_wood_upper");
+    copyAlias("wooden_door_bottom", "door_wood_lower");
+    copyAlias("oak_trapdoor", "trapdoor");
     copyAlias("poppy", "flower_rose");
     copyAlias("dandelion", "flower_dandelion");
     copyAlias("blue_orchid", "flower_blue_orchid");
