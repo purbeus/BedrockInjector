@@ -923,39 +923,46 @@ void BlockVisualRegistry::RebuildSync(const std::filesystem::path& worldDir) noe
         return false;
     };
 
-    auto isPreColoredTexture = [](uint32_t rgb24) noexcept -> bool {
-        const int r = static_cast<int>((rgb24 >> 16u) & 0xFFu);
-        const int g = static_cast<int>((rgb24 >> 8u)  & 0xFFu);
-        const int b = static_cast<int>( rgb24         & 0xFFu);
-        const int hi = std::max(r, std::max(g, b));
-        const int lo = std::min(r, std::min(g, b));
-        return (hi - lo) > 28; // Saturated pack texture (e.g. Autumn Forest crimson/amber/gold leaves) -> preserve exact RGB!
+    // Exact Minecraft Bedrock biome-tinted block table (zero RGB-diff heuristics!)
+    auto isVanillaFoliageTinted = [](std::string_view n) noexcept -> bool {
+        return n == "oak_leaves" || n == "leaves_oak" || n == "leaves_oak_opaque" ||
+               n == "dark_oak_leaves" || n == "leaves_big_oak" || n == "leaves_big_oak_opaque" ||
+               n == "jungle_leaves" || n == "leaves_jungle" || n == "leaves_jungle_opaque" ||
+               n == "acacia_leaves" || n == "leaves_acacia" || n == "leaves_acacia_opaque" ||
+               n == "mangrove_leaves" || n == "mangrove_leaves_opaque" ||
+               n == "leaves" || n == "leaves2";
+    };
+    auto isVanillaSpruceLeaves = [](std::string_view n) noexcept -> bool {
+        return n == "spruce_leaves" || n == "leaves_spruce" || n == "leaves_spruce_opaque";
+    };
+    auto isVanillaBirchLeaves = [](std::string_view n) noexcept -> bool {
+        return n == "birch_leaves" || n == "leaves_birch" || n == "leaves_birch_opaque";
     };
 
-    auto inferTintAndFlags = [&](std::string_view name, uint32_t topRgb24, uint8_t& outTint, uint8_t& outFlags, uint8_t& outLight) noexcept {
+    auto inferTintAndFlags = [&](std::string_view name, uint32_t /*topRgb24*/, uint8_t& outTint, uint8_t& outFlags, uint8_t& outLight) noexcept {
         outTint  = 0u;
         outFlags = BEDROCK_SPAN_FLAG_SOLID;
         outLight = 0u;
         if (name == "grass" || name == "grass_block") {
-            outTint = isPreColoredTexture(topRgb24) ? 0u : 1u;
+            outTint = 1u;
             outFlags = static_cast<uint8_t>(BEDROCK_SPAN_FLAG_SOLID | BEDROCK_SPAN_FLAG_GRASS_SIDE);
         } else if (name.find("leaves") != std::string_view::npos) {
             outFlags = static_cast<uint8_t>(BEDROCK_SPAN_FLAG_SOLID | BEDROCK_SPAN_FLAG_FOLIAGE);
-            if (name.find("cherry") != std::string_view::npos || name.find("pale_oak") != std::string_view::npos ||
-                name.find("azalea") != std::string_view::npos || isPreColoredTexture(topRgb24)) {
-                outTint = 0u;
-            } else if (name.find("spruce") != std::string_view::npos) {
+            if (isVanillaSpruceLeaves(name)) {
                 outTint = 4u;
-            } else if (name.find("birch") != std::string_view::npos) {
+            } else if (isVanillaBirchLeaves(name)) {
                 outTint = 5u;
-            } else {
+            } else if (isVanillaFoliageTinted(name)) {
                 outTint = 2u;
+            } else {
+                // Cherry, pale oak, azalea, and custom add-on leaves (e.g. autumn poplar) carry authored color directly
+                outTint = 0u;
             }
         } else if (name == "short_grass" || name == "tall_grass" || name == "tallgrass" ||
                    name == "double_plant_grass_top" || name == "double_plant_grass_bottom" ||
                    name == "double_plant_fern_top" || name == "double_plant_fern_bottom" ||
                    name == "fern" || name == "large_fern" || name == "vine" || name == "sugar_cane" || name == "reeds") {
-            outTint = isPreColoredTexture(topRgb24) ? 0u : 1u;
+            outTint = 1u;
             outFlags = static_cast<uint8_t>(BEDROCK_SPAN_FLAG_SOLID | BEDROCK_SPAN_FLAG_FOLIAGE);
         } else if (name == "water" || name == "flowing_water") {
             outTint = 3u; outFlags = BEDROCK_SPAN_FLAG_WATER;
@@ -989,7 +996,7 @@ void BlockVisualRegistry::RebuildSync(const std::filesystem::path& worldDir) noe
                 if (sideM.hasCutout) {
                     f |= BEDROCK_TILE_FLAG_ALPHA_TINT_SIDE;
                 }
-            } else if (!isPreColoredTexture(sideM.avgRgb24)) {
+            } else {
                 f |= BEDROCK_TILE_FLAG_TINT_SIDE;
             }
         }
