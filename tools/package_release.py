@@ -14,9 +14,11 @@ import sys
 import zipfile
 from pathlib import Path
 
-PROJECTS_ROOT = Path(__file__).resolve().parent.parent.parent
-RUNTIME_DIR   = PROJECTS_ROOT / "BedrockRuntime"
-RELEASES_DIR  = PROJECTS_ROOT / "Releases"
+PROJECTS_ROOT      = Path(__file__).resolve().parent.parent.parent
+STABLE_RUNTIME_DIR = PROJECTS_ROOT / "BedrockRuntime"
+V2_RUNTIME_DIR     = PROJECTS_ROOT / "BedrockRuntime_v2"
+STABLE_RELEASES    = PROJECTS_ROOT / "Releases"
+V2_RELEASES        = PROJECTS_ROOT / "Releases_v2"
 
 REPOS = {
     "BedrockInjector": PROJECTS_ROOT / "BedrockInjector",
@@ -24,14 +26,28 @@ REPOS = {
     "BedrockLOD":      PROJECTS_ROOT / "BedrockLOD",
 }
 
-BINARY_PARITY = [
-    (REPOS["BedrockInjector"] / "build/windows/x64/release/BedrockInjector.exe", RUNTIME_DIR / "BedrockInjector.exe",                   "BedrockInjector.exe"),
-    (REPOS["BedrockInjector"] / "build/windows/x64/release/BedrockLauncher.exe", RUNTIME_DIR / "BedrockLauncher.exe",                   "BedrockLauncher.exe"),
-    (REPOS["BedrockInjector"] / "build/windows/x64/release/BedrockInjector.dll", RUNTIME_DIR / "BedrockInjector.dll",                   "BedrockInjector.dll"),
-    (REPOS["VibrantPT"]       / "build/windows/x64/release/VibrantPT.dll",       RUNTIME_DIR / "VibrantPT/VibrantPT.dll",               "VibrantPT/VibrantPT.dll"),
-    (REPOS["BedrockLOD"]      / "build/windows/x64/release/BedrockLOD.dll",      RUNTIME_DIR / "BedrockLOD/BedrockLOD.dll",             "BedrockLOD/BedrockLOD.dll"),
-    (REPOS["BedrockLOD"]      / "build/windows/x64/release/BedrockLOD-Seeder.exe", RUNTIME_DIR / "BedrockLOD/BedrockLOD-Seeder.exe",    "BedrockLOD/BedrockLOD-Seeder.exe"),
-]
+
+def detect_is_v2_branch() -> bool:
+    try:
+        br = subprocess.check_output(
+            ["git", "-C", str(REPOS["BedrockInjector"]), "rev-parse", "--abbrev-ref", "HEAD"],
+            text=True,
+            stderr=subprocess.DEVNULL,
+        ).strip()
+        return br.startswith("dev/v2")
+    except Exception:
+        return False
+
+
+def build_binary_parity(runtime_dir: Path) -> list[tuple[Path, Path, str]]:
+    return [
+        (REPOS["BedrockInjector"] / "build/windows/x64/release/BedrockInjector.exe", runtime_dir / "BedrockInjector.exe",                 "BedrockInjector.exe"),
+        (REPOS["BedrockInjector"] / "build/windows/x64/release/BedrockLauncher.exe", runtime_dir / "BedrockLauncher.exe",                 "BedrockLauncher.exe"),
+        (REPOS["BedrockInjector"] / "build/windows/x64/release/BedrockInjector.dll", runtime_dir / "BedrockInjector.dll",                 "BedrockInjector.dll"),
+        (REPOS["VibrantPT"]       / "build/windows/x64/release/VibrantPT.dll",       runtime_dir / "VibrantPT/VibrantPT.dll",             "VibrantPT/VibrantPT.dll"),
+        (REPOS["BedrockLOD"]      / "build/windows/x64/release/BedrockLOD.dll",      runtime_dir / "BedrockLOD/BedrockLOD.dll",           "BedrockLOD/BedrockLOD.dll"),
+        (REPOS["BedrockLOD"]      / "build/windows/x64/release/BedrockLOD-Seeder.exe", runtime_dir / "BedrockLOD/BedrockLOD-Seeder.exe",  "BedrockLOD/BedrockLOD-Seeder.exe"),
+    ]
 
 STREAMLINE_DLLS = [
     "nvngx_dlss.dll",
@@ -254,14 +270,26 @@ def do_git_release(tag: str) -> None:
 
 def main() -> int:
     ap = argparse.ArgumentParser(description="Package portable BedrockInjector Suite release ZIP")
-    ap.add_argument("--tag", required=True, help="Release tag (e.g., v1.0.0)")
-    ap.add_argument("--git-release", action="store_true", help="Merge VibrantPT -> main, tag, and push all 3 repos")
+    ap.add_argument("--tag", required=True, help="Release tag (e.g., v1.0.0 or v2.0-phase0)")
+    ap.add_argument("--git-release", action="store_true", help="Tag and push all 3 repos (main only unless --v2)")
     ap.add_argument("--no-open", action="store_true", help="Do not open Explorer highlighting the output ZIP")
+    ap.add_argument("--v2", action="store_true", help="Package from BedrockRuntime_v2 into Releases_v2")
+    ap.add_argument("--runtime-dir", default=None, help="Explicit runtime directory override")
+    ap.add_argument("--out-dir", default=None, help="Explicit release output directory override")
     args = ap.parse_args()
+
+    is_v2 = args.v2 or detect_is_v2_branch()
+    RUNTIME_DIR  = Path(args.runtime_dir).resolve() if args.runtime_dir else (V2_RUNTIME_DIR if is_v2 else STABLE_RUNTIME_DIR)
+    RELEASES_DIR = Path(args.out_dir).resolve()     if args.out_dir     else (V2_RELEASES if is_v2 else STABLE_RELEASES)
+    BINARY_PARITY = build_binary_parity(RUNTIME_DIR)
+    print(f"[release] Runtime source: {RUNTIME_DIR}")
+    print(f"[release] Release output: {RELEASES_DIR}")
 
     tag = args.tag.strip()
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", tag) or ".." in tag:
         raise SystemExit(f"[ERROR] Invalid --tag '{tag}'. Expected alphanumeric/._- (1..64 chars, no '..').")
+    if args.git_release and is_v2:
+        raise SystemExit("[ERROR] Refusing --git-release onto main while on dev/v2 branch. Push dev/v2-multiplatform via direct_dev.py git-sync instead.")
 
     # 0. Verify ABI guards before packaging
     for repo_name in ("VibrantPT", "BedrockLOD"):

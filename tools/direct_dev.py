@@ -16,7 +16,8 @@ import sys
 from pathlib import Path
 
 PROJECTS_ROOT = Path(__file__).resolve().parent.parent.parent
-RUNTIME_DIR   = PROJECTS_ROOT / "BedrockRuntime"
+STABLE_RUNTIME_DIR = PROJECTS_ROOT / "BedrockRuntime"
+V2_RUNTIME_DIR     = PROJECTS_ROOT / "BedrockRuntime_v2"
 _XMAKE_FOUND  = shutil.which("xmake")
 XMAKE_EXE     = Path(_XMAKE_FOUND) if _XMAKE_FOUND else Path(r"C:\Users\kaize\xmake\xmake.exe")
 
@@ -25,6 +26,72 @@ REPOS = {
     "vibrantpt": PROJECTS_ROOT / "VibrantPT",
     "lod":       PROJECTS_ROOT / "BedrockLOD",
 }
+
+STREAMLINE_DLLS = (
+    "nvngx_dlss.dll",
+    "nvngx_dlssd.dll",
+    "sl.common.dll",
+    "sl.dlss.dll",
+    "sl.dlss_d.dll",
+    "sl.interposer.dll",
+    "sl.pcl.dll",
+    "sl.reflex.dll",
+)
+
+DEFAULT_MODS_MANIFEST = {
+    "schemaVersion": 1,
+    "mods": [
+        {
+            "id": "bedrockinjector_host",
+            "name": "BedrockInjector Host Runtime",
+            "dll": "BedrockInjector.dll",
+            "offsets": "offsets.json",
+            "log": "bedrockinjector.log",
+            "enabled": True,
+            "priority": 5,
+        },
+        {
+            "id": "vibrantpt",
+            "name": "VibrantPT",
+            "dll": "VibrantPT\\VibrantPT.dll",
+            "offsets": "VibrantPT\\offsets.json",
+            "log": "bedrockinjector.log",
+            "enabled": True,
+            "priority": 10,
+        },
+        {
+            "id": "bedrocklod",
+            "name": "BedrockLOD",
+            "dll": "BedrockLOD\\BedrockLOD.dll",
+            "offsets": "BedrockLOD\\offsets.json",
+            "log": "bedrockinjector.log",
+            "enabled": True,
+            "priority": 20,
+        },
+    ],
+}
+
+
+def detect_is_v2_branch() -> bool:
+    try:
+        br = subprocess.check_output(
+            ["git", "-C", str(REPOS["injector"]), "rev-parse", "--abbrev-ref", "HEAD"],
+            text=True,
+            stderr=subprocess.DEVNULL,
+        ).strip()
+        return br.startswith("dev/v2")
+    except Exception:
+        return False
+
+
+def resolve_runtime_dir(explicit: str | None = None, force_v2: bool = False, force_stable: bool = False) -> Path:
+    if explicit:
+        return Path(explicit).resolve()
+    if force_stable:
+        return STABLE_RUNTIME_DIR
+    if force_v2 or detect_is_v2_branch():
+        return V2_RUNTIME_DIR
+    return STABLE_RUNTIME_DIR
 REPO_ALIASES = {
     "bedrockinjector": "injector",
     "injector":        "injector",
@@ -120,6 +187,12 @@ def verify_binary_deps_and_exports(dumpbin: Path, bin_path: Path, expected_expor
 
 
 def cmd_build(args) -> int:
+    RUNTIME_DIR = resolve_runtime_dir(
+        explicit=getattr(args, "runtime_dir", None),
+        force_v2=getattr(args, "v2", False),
+        force_stable=getattr(args, "stable", False),
+    )
+    print(f"[direct_dev] Staging runtime directory: {RUNTIME_DIR}")
     target = args.target.lower()
     targets = ["injector", "vibrantpt", "lod"] if target == "all" else [REPO_ALIASES.get(target, target)]
     for t in targets:
@@ -222,6 +295,20 @@ def cmd_build(args) -> int:
     print(f"[direct_dev] dumpbin verified 0 forbidden imports & required exports across {len(built_bins)} binary(s).")
 
     # 4. Stage files & verify exact SHA-256 parity
+    RUNTIME_DIR.mkdir(parents=True, exist_ok=True)
+    # Bootstrap Streamline DLLs & default manifest into isolated v2 runtime if missing (never mutates stable BedrockRuntime)
+    if RUNTIME_DIR.resolve() != STABLE_RUNTIME_DIR.resolve():
+        vpt_dst = RUNTIME_DIR / "VibrantPT"
+        vpt_dst.mkdir(parents=True, exist_ok=True)
+        vpt_stable = STABLE_RUNTIME_DIR / "VibrantPT"
+        for dll in STREAMLINE_DLLS:
+            dst_dll = vpt_dst / dll
+            src_dll = vpt_stable / dll
+            if not dst_dll.is_file() and src_dll.is_file():
+                safe_copy(src_dll, dst_dll)
+        manifest_dst = RUNTIME_DIR / "bedrock_mods.json"
+        if not manifest_dst.is_file():
+            manifest_dst.write_text(json.dumps(DEFAULT_MODS_MANIFEST, indent=2) + "\n", encoding="utf-8")
     for src_d, dst_d in dir_copies:
         shutil.copytree(src_d, dst_d, dirs_exist_ok=True)
     for src, dst in extra_copies:
@@ -439,6 +526,9 @@ def main() -> int:
     pb = sub.add_parser("build", help="ABI-check, xmake-build, dumpbin-verify, stage, and apply ACLs")
     pb.add_argument("target", nargs="?", default="all", help="all | injector | vibrantpt | lod")
     pb.add_argument("--no-acl", action="store_true", help="Skip icacls refresh")
+    pb.add_argument("--runtime-dir", default=None, help="Explicit staging directory override")
+    pb.add_argument("--v2", action="store_true", help="Force staging into BedrockRuntime_v2")
+    pb.add_argument("--stable", action="store_true", help="Force staging into stable BedrockRuntime")
     pb.set_defaults(func=cmd_build)
 
     pp = sub.add_parser("probe", help="Dump source slices and regex greps into direct_probe_latest.txt")
