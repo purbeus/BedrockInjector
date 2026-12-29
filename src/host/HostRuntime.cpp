@@ -2988,6 +2988,23 @@ int32_t Api_GetSuppressedStageStats(BedrockHostStageStatsV3* outStats) {
     return HostStageSuppressor::Instance().GetStats(outStats);
 }
 
+int32_t Api_GetBlockTextureAtlasV3(
+    const uint8_t** outAlbedoRgba,
+    const uint8_t** outMersRgba,
+    uint32_t*       outTileSize,
+    uint32_t*       outTileCount,
+    uint32_t*       outEpoch
+) {
+    return BlockVisualRegistry::Instance().GetBlockTextureAtlas(
+        outAlbedoRgba, outMersRgba, outTileSize, outTileCount, outEpoch
+    ) ? 1 : 0;
+}
+
+int32_t Api_QueryBlockTileIdsByNameV3(const char* fullName, BedrockHostBlockTileV3* outTile) {
+    if (fullName == nullptr || outTile == nullptr) return 0;
+    return BlockVisualRegistry::Instance().QueryBlockTileByName(fullName, *outTile) ? 1 : 0;
+}
+
 static const BedrockHostApiV2 g_HostApiV2Table = {
     sizeof(BedrockHostApiV2),
     BEDROCK_HOST_API_ABI_V2,
@@ -3010,7 +3027,9 @@ static const BedrockHostApiV3 g_HostApiV3Table = {
     &Api_SetPassSkipFlags,
     &Api_GetPassSkipFlags,
     &Api_NotifyShadowPassState,
-    &Api_GetSuppressedStageStats
+    &Api_GetSuppressedStageStats,
+    &Api_GetBlockTextureAtlasV3,
+    &Api_QueryBlockTileIdsByNameV3
 };
 
 void RegistryLogCallback(const char* level, const char* msg) {

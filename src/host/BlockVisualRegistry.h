@@ -1,6 +1,7 @@
 #pragma once
 
 #include "host/BedrockHostApiV1.h"
+#include "host/BedrockHostApiV3.h"
 
 #include <atomic>
 #include <cstdint>
@@ -21,10 +22,17 @@ struct RegistrySnapshot {
     bool                                                        hasGrassColormap = false;
     bool                                                        hasFoliageColormap = false;
     std::unordered_map<std::string, BedrockHostBlockVisualV2>   blockByShortName;
+    std::unordered_map<std::string, BedrockHostBlockTileV3>     blockTileByShortName;
     std::unordered_map<uint16_t, BedrockHostBiomeVisualV2>      biomeById;
     std::unordered_map<std::string, uint32_t>                   cutoutMaskByStem;
     std::vector<uint32_t>                                       packedCutoutMasks; // 8 words/mask, mask 0 = all-ones
     uint32_t                                                    cutoutMaskCount = 1u;
+    // Active resource-pack 16x16 RGBA8 block texture + MERS tile arrays (tile 0 = white / neutral MERS)
+    uint32_t                                                    blockTileSize  = 16u;
+    uint32_t                                                    blockTileCount = 1u;
+    uint32_t                                                    blockMersCount = 0u;
+    std::vector<uint8_t>                                        albedoTilesRgba; // blockTileCount * 16 * 16 * 4
+    std::vector<uint8_t>                                        mersTilesRgba;   // blockTileCount * 16 * 16 * 4
 };
 
 // Thread-safe, immutable-snapshot active resource-pack visual registry.
@@ -43,8 +51,16 @@ public:
     [[nodiscard]] std::shared_ptr<const RegistrySnapshot> GetSnapshot() const noexcept;
 
     bool     QueryBlockVisualByName(std::string_view fullName, BedrockHostBlockVisualV2& outVis) const noexcept;
+    bool     QueryBlockTileByName(std::string_view fullName, BedrockHostBlockTileV3& outTile) const noexcept;
     bool     QueryBiomeVisualById(uint16_t biomeId, BedrockHostBiomeVisualV2& outVis) const noexcept;
     bool     GetCutoutMaskBuffer(const uint32_t** outWords, uint32_t* outWordCount, uint32_t* outMaskCount) const noexcept;
+    bool     GetBlockTextureAtlas(
+        const uint8_t** outAlbedoRgba,
+        const uint8_t** outMersRgba,
+        uint32_t*       outTileSize,
+        uint32_t*       outTileCount,
+        uint32_t*       outEpoch
+    ) const noexcept;
     uint32_t LookupCutoutMaskId(std::string_view shortName) const noexcept;
 
     // Helper for HostRuntime's surface classifier to fetch exact pack-resolved block/biome colors

@@ -21,6 +21,8 @@ namespace {
 
 constexpr uint32_t kMaxCutoutMasks = 2048u;
 constexpr uint32_t kWordsPerMask   = 8u;
+constexpr uint32_t kBlockTileSize  = 16u;
+constexpr uint32_t kMaxBlockTiles  = 2048u; // D3D12_REQ_TEXTURE2D_ARRAY_AXIS_DIMENSION
 
 std::string ToLowerAscii(std::string_view s) {
     std::string out;
@@ -70,6 +72,49 @@ struct DecodedImage {
     uint32_t             height = 0u;
     std::vector<uint8_t> rgba; // width * height * 4
 };
+
+void ResampleToTile16(const DecodedImage& img, uint8_t outRgba[kBlockTileSize * kBlockTileSize * 4u], bool forceAlphaZero = false) noexcept {
+    if (img.width == 0u || img.height == 0u || img.rgba.size() < static_cast<size_t>(img.width) * img.height * 4u) {
+        std::memset(outRgba, 0, kBlockTileSize * kBlockTileSize * 4u);
+        return;
+    }
+    if (img.width == kBlockTileSize && img.height == kBlockTileSize) {
+        std::memcpy(outRgba, img.rgba.data(), kBlockTileSize * kBlockTileSize * 4u);
+        if (forceAlphaZero) {
+            for (uint32_t p = 0u; p < kBlockTileSize * kBlockTileSize; ++p) outRgba[p * 4u + 3u] = 0u;
+        }
+        return;
+    }
+    for (uint32_t ty = 0u; ty < kBlockTileSize; ++ty) {
+        const uint32_t sy0 = (ty * img.height) / kBlockTileSize;
+        const uint32_t sy1 = std::max(sy0 + 1u, ((ty + 1u) * img.height) / kBlockTileSize);
+        for (uint32_t tx = 0u; tx < kBlockTileSize; ++tx) {
+            const uint32_t sx0 = (tx * img.width) / kBlockTileSize;
+            const uint32_t sx1 = std::max(sx0 + 1u, ((tx + 1u) * img.width) / kBlockTileSize);
+            uint32_t r = 0u, g = 0u, b = 0u, a = 0u, cnt = 0u;
+            for (uint32_t sy = sy0; sy < sy1 && sy < img.height; ++sy) {
+                for (uint32_t sx = sx0; sx < sx1 && sx < img.width; ++sx) {
+                    const size_t idx = (static_cast<size_t>(sy) * img.width + sx) * 4u;
+                    r += img.rgba[idx + 0u];
+                    g += img.rgba[idx + 1u];
+                    b += img.rgba[idx + 2u];
+                    a += img.rgba[idx + 3u];
+                    ++cnt;
+                }
+            }
+            const size_t dst = (static_cast<size_t>(ty) * kBlockTileSize + tx) * 4u;
+            if (cnt > 0u) {
+                outRgba[dst + 0u] = static_cast<uint8_t>(r / cnt);
+                outRgba[dst + 1u] = static_cast<uint8_t>(g / cnt);
+                outRgba[dst + 2u] = static_cast<uint8_t>(b / cnt);
+                outRgba[dst + 3u] = forceAlphaZero ? 0u : static_cast<uint8_t>(a / cnt);
+            } else {
+                outRgba[dst + 0u] = 128u; outRgba[dst + 1u] = 128u; outRgba[dst + 2u] = 128u;
+                outRgba[dst + 3u] = forceAlphaZero ? 0u : 255u;
+            }
+        }
+    }
+}
 
 bool DecodePngRgba(IWICImagingFactory* factory, const uint8_t* data, uint32_t size, DecodedImage& out) noexcept {
     out = {};
@@ -238,23 +283,42 @@ uint32_t SampleColormapRgb(const DecodedImage& img, float temp, float downfall) 
            static_cast<uint32_t>(img.rgba[idx + 2u]);
 }
 
-// Parse active pack UUIDs from global_resource_packs.json or world_resource_packs.json
-// Returns UUIDs in priority order (lowest -> highest, reversed from JSON top-down order).
-std::vector<std::string> ParsePackOrderUuids(const std::filesystem::path& jsonPath) {
+struct PackOrderEntry {
+    std::string uuid;
+    std::string subpack;
+};
+
+// Parse active pack UUIDs + optional subpack names from global_resource_packs.json or world_resource_packs.json
+// Returns entries in priority order (lowest -> highest, reversed from JSON top-down order).
+std::vector<PackOrderEntry> ParsePackOrderEntries(const std::filesystem::path& jsonPath) {
     const std::string txt = ReadTextFile(jsonPath);
     if (txt.empty()) return {};
-    std::vector<std::string> uuids;
+    std::vector<PackOrderEntry> out;
     size_t pos = 0u;
     while ((pos = txt.find("\"pack_id\"", pos)) != std::string::npos) {
         size_t q0 = txt.find('\"', pos + 9u);
         if (q0 == std::string::npos) break;
         size_t q1 = txt.find('\"', q0 + 1u);
         if (q1 == std::string::npos) break;
-        uuids.push_back(ToLowerAscii(std::string_view(txt).substr(q0 + 1u, q1 - q0 - 1u)));
+        PackOrderEntry ent{};
+        ent.uuid = ToLowerAscii(std::string_view(txt).substr(q0 + 1u, q1 - q0 - 1u));
+        // Look for optional "subpack" inside the same JSON object before the closing '}'
+        const size_t objEnd = txt.find('}', q1 + 1u);
+        const size_t spKey = txt.find("\"subpack\"", q1 + 1u);
+        if (spKey != std::string::npos && (objEnd == std::string::npos || spKey < objEnd)) {
+            size_t sq0 = txt.find('\"', spKey + 9u);
+            if (sq0 != std::string::npos && (objEnd == std::string::npos || sq0 < objEnd)) {
+                size_t sq1 = txt.find('\"', sq0 + 1u);
+                if (sq1 != std::string::npos && (objEnd == std::string::npos || sq1 < objEnd)) {
+                    ent.subpack = txt.substr(sq0 + 1u, sq1 - sq0 - 1u);
+                }
+            }
+        }
+        out.push_back(std::move(ent));
         pos = q1 + 1u;
     }
-    std::reverse(uuids.begin(), uuids.end()); // Last-applied wins
-    return uuids;
+    std::reverse(out.begin(), out.end()); // Last-applied wins
+    return out;
 }
 
 std::string ExtractManifestHeaderUuid(const std::filesystem::path& manifestPath) {
@@ -351,9 +415,10 @@ void ParseTerrainTextureJson(const std::string& txt, std::unordered_map<std::str
 struct BlockTexKeys {
     std::string upKey;
     std::string sideKey;
+    std::string downKey;
 };
 
-// Parse lightweight blocks.json: maps block short name -> (upKey, sideKey)
+// Parse lightweight blocks.json: maps block short name -> (upKey, sideKey, downKey)
 void ParseBlocksJson(const std::string& txt, std::unordered_map<std::string, BlockTexKeys>& blockToKeys) {
     size_t pos = txt.find('{');
     if (pos == std::string::npos) return;
@@ -396,7 +461,7 @@ void ParseBlocksJson(const std::string& txt, std::unordered_map<std::string, Blo
                 } else if (depth == 2 && tok == "textures" && !curBlock.empty()) {
                     if (pos < txt.size() && txt[pos] == '\"') {
                         std::string v = ToLowerAscii(readStr(pos));
-                        blockToKeys[curBlock] = BlockTexKeys{ v, v };
+                        blockToKeys[curBlock] = BlockTexKeys{ v, v, v };
                     } else if (pos < txt.size() && txt[pos] == '{') {
                         inTextures = true;
                         texturesDepth = depth + 1;
@@ -407,8 +472,12 @@ void ParseBlocksJson(const std::string& txt, std::unordered_map<std::string, Blo
                         std::string v = ToLowerAscii(readStr(pos));
                         auto& entry = blockToKeys[curBlock];
                         if (subKey == "up") entry.upKey = v;
-                        else if (subKey == "side" || subKey == "north") entry.sideKey = v;
-                        else if (entry.upKey.empty()) entry.upKey = v;
+                        else if (subKey == "down") entry.downKey = v;
+                        else if (subKey == "side" || subKey == "north" || subKey == "south" || subKey == "east" || subKey == "west") {
+                            if (subKey == "side" || entry.sideKey.empty()) entry.sideKey = v;
+                        } else if (entry.upKey.empty()) {
+                            entry.upKey = v;
+                        }
                     }
                 }
             }
@@ -538,10 +607,10 @@ void BlockVisualRegistry::RebuildSync(const std::filesystem::path& worldDir) noe
         std::sort(packDirs.begin(), packDirs.end(), [&](const auto& a, const auto& b) { return parseVer(a) < parseVer(b); });
     }
 
-    // 2. Discover user global + world resource packs by manifest UUID (including development packs & packcache!)
+    // 2. Discover user global + world resource packs by manifest UUID (including development packs, packcache & active subpacks!)
     std::unordered_map<std::string, std::filesystem::path> uuidToDir;
     const auto usersRoot = FindComMojangUsersDir();
-    std::vector<std::string> activeGlobalUuids;
+    std::vector<PackOrderEntry> activeGlobalPacks;
     if (!usersRoot.empty()) {
         const auto sharedRoot = usersRoot / L"Shared" / L"games" / L"com.mojang";
         IndexPackDirectoryByUuid(sharedRoot / L"packcache", uuidToDir, 3);
@@ -555,48 +624,80 @@ void BlockVisualRegistry::RebuildSync(const std::filesystem::path& worldDir) noe
             IndexPackDirectoryByUuid(cm / L"development_resource_packs", uuidToDir, 2);
             const auto gp = cm / L"minecraftpe" / L"global_resource_packs.json";
             if (std::filesystem::is_regular_file(gp, ec)) {
-                auto uList = ParsePackOrderUuids(gp);
+                auto uList = ParsePackOrderEntries(gp);
                 for (auto& u : uList) {
-                    if (std::find(activeGlobalUuids.begin(), activeGlobalUuids.end(), u) == activeGlobalUuids.end()) {
-                        activeGlobalUuids.push_back(std::move(u));
-                    }
+                    const bool dup = std::any_of(activeGlobalPacks.begin(), activeGlobalPacks.end(),
+                        [&](const PackOrderEntry& e) { return e.uuid == u.uuid; });
+                    if (!dup) activeGlobalPacks.push_back(std::move(u));
                 }
             }
         }
     }
     uint32_t userPacksApplied = 0u;
-    for (const auto& uuid : activeGlobalUuids) {
-        if (auto it = uuidToDir.find(uuid); it != uuidToDir.end()) {
+    auto pushPackWithSubpack = [&](const PackOrderEntry& pe) {
+        if (auto it = uuidToDir.find(pe.uuid); it != uuidToDir.end()) {
             packDirs.push_back(it->second);
+            if (!pe.subpack.empty()) {
+                const auto spDir = it->second / L"subpacks" / std::filesystem::path(pe.subpack);
+                if (std::filesystem::is_directory(spDir, ec)) {
+                    packDirs.push_back(spDir);
+                }
+            }
             ++userPacksApplied;
         }
+    };
+    for (const auto& pe : activeGlobalPacks) {
+        pushPackWithSubpack(pe);
     }
     if (!worldDir.empty() && std::filesystem::is_directory(worldDir, ec)) {
         IndexPackDirectoryByUuid(worldDir / L"resource_packs", uuidToDir, 2);
-        const auto worldPackUuids = ParsePackOrderUuids(worldDir / L"world_resource_packs.json");
-        for (const auto& uuid : worldPackUuids) {
-            if (auto it = uuidToDir.find(uuid); it != uuidToDir.end()) {
-                packDirs.push_back(it->second);
-                ++userPacksApplied;
-            }
+        const auto worldPacks = ParsePackOrderEntries(worldDir / L"world_resource_packs.json");
+        for (const auto& pe : worldPacks) {
+            pushPackWithSubpack(pe);
         }
     }
 
-    // 3. Layer raw block textures, colormaps, blocks.json, and terrain_texture.json across pack stack
+    // 3. Layer raw block textures, PBR _mer/_mers maps, colormaps, blocks.json, and terrain_texture.json across pack stack
     struct RawImgBytes {
         std::vector<uint8_t> bytes;
-        bool                 isTga = false;
+        bool                 isTga  = false;
+        bool                 isMers = false; // true for 4-channel _mers (A=subsurface); false for 3-channel _mer (A unused)
     };
-    auto isIgnoredStem = [](std::string_view s) noexcept {
+    auto isIgnoredAlbedoStem = [](std::string_view s) noexcept {
         return s.ends_with("_mer") || s.ends_with("_mers") || s.ends_with("_normal") ||
                s.ends_with("_heightmap") || s.ends_with("_carried") || s.ends_with("_colormap");
     };
 
     std::unordered_map<std::string, RawImgBytes> stemToRaw;
+    std::unordered_map<std::string, RawImgBytes> merStemToRaw;
     RawImgBytes grassColormapRaw{};
     RawImgBytes foliageColormapRaw{};
     std::unordered_map<std::string, std::string>  texKeyToStem;
     std::unordered_map<std::string, BlockTexKeys> blockToTexKeys;
+
+    auto ingestStemBytes = [&](const std::string& stem, const uint8_t* ptr, size_t sz, bool isTga) {
+        if (stem.ends_with("_mers") && stem.size() > 5u) {
+            const std::string base = stem.substr(0u, stem.size() - 5u);
+            auto& dst = merStemToRaw[base];
+            dst.bytes.assign(ptr, ptr + sz);
+            dst.isTga  = isTga;
+            dst.isMers = true;
+            return;
+        }
+        if (stem.ends_with("_mer") && stem.size() > 4u) {
+            const std::string base = stem.substr(0u, stem.size() - 4u);
+            auto& dst = merStemToRaw[base];
+            dst.bytes.assign(ptr, ptr + sz);
+            dst.isTga  = isTga;
+            dst.isMers = false;
+            return;
+        }
+        if (isIgnoredAlbedoStem(stem)) return;
+        auto& dst = stemToRaw[stem];
+        dst.bytes.assign(ptr, ptr + sz);
+        dst.isTga  = isTga;
+        dst.isMers = false;
+    };
 
     auto ingestBrarchive = [&](const std::filesystem::path& brPath, bool isColormap) {
         std::vector<uint8_t> ar;
@@ -626,10 +727,7 @@ void BlockVisualRegistry::RebuildSync(const std::filesystem::path& worldDir) noe
                 if (stem == "foliage") { foliageColormapRaw.bytes.assign(ar.data() + absOff, ar.data() + absOff + sz); foliageColormapRaw.isTga = isTga; }
                 continue;
             }
-            if (isIgnoredStem(stem)) continue;
-            auto& dst = stemToRaw[stem];
-            dst.bytes.assign(ar.data() + absOff, ar.data() + absOff + sz);
-            dst.isTga = isTga;
+            ingestStemBytes(stem, ar.data() + absOff, sz, isTga);
         }
     };
 
@@ -659,10 +757,9 @@ void BlockVisualRegistry::RebuildSync(const std::filesystem::path& worldDir) noe
                 const bool isTga = (ext == ".tga");
                 if (!isPng && !isTga) continue;
                 const std::string stem = ToLowerAscii(f.path().stem().string());
-                if (isIgnoredStem(stem)) continue;
                 std::vector<uint8_t> bytes;
                 if (ReadFileBytes(f.path(), bytes)) {
-                    stemToRaw[stem] = RawImgBytes{ std::move(bytes), isTga };
+                    ingestStemBytes(stem, bytes.data(), bytes.size(), isTga);
                 }
             }
         }
@@ -692,6 +789,18 @@ void BlockVisualRegistry::RebuildSync(const std::filesystem::path& worldDir) noe
     snap->userPackCount = userPacksApplied;
     snap->packedCutoutMasks.assign(kWordsPerMask, 0xFFFFFFFFu); // mask 0 = all-ones dummy
     snap->cutoutMaskCount = 1u;
+    snap->blockTileSize   = kBlockTileSize;
+    snap->blockTileCount  = 1u;
+    snap->blockMersCount  = 0u;
+    constexpr size_t kTileBytes = static_cast<size_t>(kBlockTileSize) * kBlockTileSize * 4u;
+    snap->albedoTilesRgba.reserve(std::min<size_t>(stemToRaw.size() + 1u, kMaxBlockTiles) * kTileBytes);
+    snap->mersTilesRgba.reserve(std::min<size_t>(stemToRaw.size() + 1u, kMaxBlockTiles) * kTileBytes);
+    // Tile 0: solid white albedo + neutral dielectric MERS (M=0, E=0, R=210, S=0)
+    snap->albedoTilesRgba.resize(kTileBytes, 255u);
+    snap->mersTilesRgba.resize(kTileBytes, 0u);
+    for (size_t p = 0u; p < static_cast<size_t>(kBlockTileSize) * kBlockTileSize; ++p) {
+        snap->mersTilesRgba[p * 4u + 2u] = 210u;
+    }
 
     auto decodeRaw = [&](const RawImgBytes& raw, DecodedImage& dst) noexcept -> bool {
         if (raw.bytes.empty()) return false;
@@ -704,15 +813,61 @@ void BlockVisualRegistry::RebuildSync(const std::filesystem::path& worldDir) noe
     snap->hasGrassColormap   = decodeRaw(grassColormapRaw, grassCm);
     snap->hasFoliageColormap = decodeRaw(foliageColormapRaw, foliageCm);
 
-    std::unordered_map<std::string, uint32_t> stemToRgb;
-    stemToRgb.reserve(stemToRaw.size());
+    struct StemTileMeta {
+        uint32_t avgRgb24   = 0x808080u;
+        uint16_t tileId     = 0u;
+        bool     hasMers    = false;
+        bool     hasCutout  = false;
+    };
+    std::unordered_map<std::string, StemTileMeta> stemToMeta;
+    stemToMeta.reserve(stemToRaw.size());
 
-    for (const auto& [stem, raw] : stemToRaw) {
+    // Deterministic sorted iteration so tile indices stay stable across runs
+    std::vector<std::string> sortedStems;
+    sortedStems.reserve(stemToRaw.size());
+    for (const auto& kv : stemToRaw) sortedStems.push_back(kv.first);
+    std::sort(sortedStems.begin(), sortedStems.end());
+
+    uint8_t tileAlbScratch[kTileBytes]{};
+    uint8_t tileMerScratch[kTileBytes]{};
+    for (const auto& stem : sortedStems) {
+        const auto& raw = stemToRaw[stem];
         DecodedImage img{};
         if (!decodeRaw(raw, img)) continue;
         const TexSummary sum = AnalyzeTextureRgba(img);
         if (!sum.valid) continue;
-        stemToRgb[stem] = sum.avgRgb24;
+
+        StemTileMeta meta{};
+        meta.avgRgb24  = sum.avgRgb24;
+        meta.hasCutout = sum.hasTransparency;
+
+        if (snap->blockTileCount < kMaxBlockTiles) {
+            meta.tileId = static_cast<uint16_t>(snap->blockTileCount++);
+            ResampleToTile16(img, tileAlbScratch, false);
+            snap->albedoTilesRgba.insert(snap->albedoTilesRgba.end(), tileAlbScratch, tileAlbScratch + kTileBytes);
+
+            bool decodedMer = false;
+            if (auto mit = merStemToRaw.find(stem); mit != merStemToRaw.end()) {
+                DecodedImage merImg{};
+                if (decodeRaw(mit->second, merImg)) {
+                    ResampleToTile16(merImg, tileMerScratch, !mit->second.isMers);
+                    decodedMer = true;
+                    meta.hasMers = true;
+                    ++snap->blockMersCount;
+                }
+            }
+            if (!decodedMer) {
+                for (size_t p = 0u; p < static_cast<size_t>(kBlockTileSize) * kBlockTileSize; ++p) {
+                    tileMerScratch[p * 4u + 0u] = 0u;
+                    tileMerScratch[p * 4u + 1u] = 0u;
+                    tileMerScratch[p * 4u + 2u] = 210u;
+                    tileMerScratch[p * 4u + 3u] = 0u;
+                }
+            }
+            snap->mersTilesRgba.insert(snap->mersTilesRgba.end(), tileMerScratch, tileMerScratch + kTileBytes);
+        }
+
+        stemToMeta[stem] = meta;
         if (sum.hasTransparency && snap->cutoutMaskCount < kMaxCutoutMasks) {
             const uint32_t id = snap->cutoutMaskCount++;
             snap->cutoutMaskByStem[stem] = id;
@@ -751,16 +906,16 @@ void BlockVisualRegistry::RebuildSync(const std::filesystem::path& worldDir) noe
         snap->biomeById[b.id] = bv;
     }
 
-    // 6. Resolve block short names -> BedrockHostBlockVisualV2 (topRgb24 + sideRgb24 + cutoutMaskId + tintMode)
-    auto resolveStemRgb = [&](const std::string& keyOrStem, uint32_t& outRgb, uint32_t& outMask) -> bool {
-        if (auto it = stemToRgb.find(keyOrStem); it != stemToRgb.end()) {
-            outRgb = it->second;
+    // 6. Resolve block short names -> BedrockHostBlockVisualV2 + BedrockHostBlockTileV3
+    auto resolveStemMeta = [&](const std::string& keyOrStem, StemTileMeta& outMeta, uint32_t& outMask) -> bool {
+        if (auto it = stemToMeta.find(keyOrStem); it != stemToMeta.end()) {
+            outMeta = it->second;
             if (auto m = snap->cutoutMaskByStem.find(keyOrStem); m != snap->cutoutMaskByStem.end()) outMask = m->second;
             return true;
         }
         if (auto it = texKeyToStem.find(keyOrStem); it != texKeyToStem.end()) {
-            if (auto it2 = stemToRgb.find(it->second); it2 != stemToRgb.end()) {
-                outRgb = it2->second;
+            if (auto it2 = stemToMeta.find(it->second); it2 != stemToMeta.end()) {
+                outMeta = it2->second;
                 if (auto m = snap->cutoutMaskByStem.find(it->second); m != snap->cutoutMaskByStem.end()) outMask = m->second;
                 return true;
             }
@@ -796,6 +951,10 @@ void BlockVisualRegistry::RebuildSync(const std::filesystem::path& worldDir) noe
             } else {
                 outTint = 2u;
             }
+        } else if (name == "short_grass" || name == "tall_grass" || name == "tallgrass" ||
+                   name == "fern" || name == "large_fern" || name == "vine" || name == "sugar_cane" || name == "reeds") {
+            outTint = isPreColoredTexture(topRgb24) ? 0u : 1u;
+            outFlags = static_cast<uint8_t>(BEDROCK_SPAN_FLAG_SOLID | BEDROCK_SPAN_FLAG_FOLIAGE);
         } else if (name == "water" || name == "flowing_water") {
             outTint = 3u; outFlags = BEDROCK_SPAN_FLAG_WATER;
         } else if (name == "lava" || name == "flowing_lava") {
@@ -811,46 +970,108 @@ void BlockVisualRegistry::RebuildSync(const std::filesystem::path& worldDir) noe
         }
     };
 
-    // Populate directly from stemToRgb first (handles modern 1.20+ block names matching texture stems)
-    for (const auto& [stem, rgb] : stemToRgb) {
+    auto makeBlockTile = [&](const StemTileMeta& topM, const StemTileMeta& sideM, const StemTileMeta& botM, uint8_t tintMode, bool isGrassSide) noexcept {
+        BedrockHostBlockTileV3 bt{};
+        bt.topTileId    = topM.tileId;
+        bt.sideTileId   = sideM.tileId;
+        bt.bottomTileId = botM.tileId;
+        bt.tintMode     = tintMode;
+        uint8_t f = 0u;
+        if (topM.hasMers)  f |= BEDROCK_TILE_FLAG_TOP_MERS;
+        if (sideM.hasMers) f |= BEDROCK_TILE_FLAG_SIDE_MERS;
+        if (botM.hasMers)  f |= BEDROCK_TILE_FLAG_BOTTOM_MERS;
+        if (tintMode != 0u) {
+            f |= BEDROCK_TILE_FLAG_TINT_TOP;
+            if (!isGrassSide && !isPreColoredTexture(sideM.avgRgb24)) {
+                f |= BEDROCK_TILE_FLAG_TINT_SIDE;
+            }
+        }
+        if (topM.hasCutout || sideM.hasCutout) f |= BEDROCK_TILE_FLAG_ALPHA_CUTOUT;
+        bt.flags = f;
+        return bt;
+    };
+
+    // Populate directly from stemToMeta first (handles modern 1.20+ block names matching texture stems)
+    for (const auto& [stem, meta] : stemToMeta) {
         BedrockHostBlockVisualV2 vis{};
-        vis.topRgb24  = rgb;
-        vis.sideRgb24 = rgb;
+        vis.topRgb24  = meta.avgRgb24;
+        vis.sideRgb24 = meta.avgRgb24;
         if (auto m = snap->cutoutMaskByStem.find(stem); m != snap->cutoutMaskByStem.end()) vis.cutoutMaskId = m->second;
         inferTintAndFlags(stem, vis.topRgb24, vis.tintMode, vis.flags, vis.blockLight4);
         vis.valid = 1u;
         snap->blockByShortName[stem] = vis;
+        snap->blockTileByShortName[stem] = makeBlockTile(meta, meta, meta, vis.tintMode, (vis.flags & BEDROCK_SPAN_FLAG_GRASS_SIDE) != 0u);
     }
-    // Layer blocks.json explicit up/side mappings on top (handles grass_top/grass_side, logs, nylium, etc.)
+    // Layer blocks.json explicit up/side/down mappings on top (handles grass_top/grass_side/dirt, logs, nylium, etc.)
     for (const auto& [blkName, keys] : blockToTexKeys) {
-        uint32_t topRgb = 0u, sideRgb = 0u, topMask = 0u, sideMask = 0u;
-        const bool okTop  = !keys.upKey.empty()   && resolveStemRgb(keys.upKey, topRgb, topMask);
-        const bool okSide = !keys.sideKey.empty() && resolveStemRgb(keys.sideKey, sideRgb, sideMask);
-        if (!okTop && !okSide) continue;
+        StemTileMeta topM{}, sideM{}, downM{};
+        uint32_t topMask = 0u, sideMask = 0u, downMask = 0u;
+        const bool okTop  = !keys.upKey.empty()   && resolveStemMeta(keys.upKey, topM, topMask);
+        const bool okSide = !keys.sideKey.empty() && resolveStemMeta(keys.sideKey, sideM, sideMask);
+        const bool okDown = !keys.downKey.empty() && resolveStemMeta(keys.downKey, downM, downMask);
+        if (!okTop && !okSide && !okDown) continue;
+        const StemTileMeta& effTop  = okTop  ? topM  : (okSide ? sideM : downM);
+        const StemTileMeta& effSide = okSide ? sideM : effTop;
+        const StemTileMeta& effDown = okDown ? downM : effSide;
         BedrockHostBlockVisualV2 vis{};
-        vis.topRgb24     = okTop ? topRgb : sideRgb;
-        vis.sideRgb24    = okSide ? sideRgb : topRgb;
+        vis.topRgb24     = effTop.avgRgb24;
+        vis.sideRgb24    = effSide.avgRgb24;
         vis.cutoutMaskId = topMask ? topMask : sideMask;
         inferTintAndFlags(blkName, vis.topRgb24, vis.tintMode, vis.flags, vis.blockLight4);
         vis.valid = 1u;
         snap->blockByShortName[blkName] = vis;
+        snap->blockTileByShortName[blkName] = makeBlockTile(effTop, effSide, effDown, vis.tintMode, (vis.flags & BEDROCK_SPAN_FLAG_GRASS_SIDE) != 0u);
     }
-    // Common Bedrock alias parity (grass <-> grass_block, oak_leaves <-> leaves_oak, etc.)
+    // Common Bedrock alias parity (grass <-> grass_block, planks, logs, leaves, flora, stonebricks, etc.)
     auto copyAlias = [&](const char* dst, const char* src) {
         if (auto it = snap->blockByShortName.find(src); it != snap->blockByShortName.end()) {
             if (snap->blockByShortName.find(dst) == snap->blockByShortName.end()) {
                 snap->blockByShortName[dst] = it->second;
             }
         }
+        if (auto it = snap->blockTileByShortName.find(src); it != snap->blockTileByShortName.end()) {
+            if (snap->blockTileByShortName.find(dst) == snap->blockTileByShortName.end()) {
+                snap->blockTileByShortName[dst] = it->second;
+            }
+        }
     };
     copyAlias("grass_block", "grass");
     copyAlias("grass", "grass_block");
+    copyAlias("dirt_path", "grass_path");
+    copyAlias("grass_path", "dirt_path");
     copyAlias("oak_leaves", "leaves_oak");
     copyAlias("spruce_leaves", "leaves_spruce");
     copyAlias("birch_leaves", "leaves_birch");
     copyAlias("jungle_leaves", "leaves_jungle");
     copyAlias("acacia_leaves", "leaves_acacia");
     copyAlias("dark_oak_leaves", "leaves_big_oak");
+    copyAlias("oak_planks", "planks_oak");
+    copyAlias("spruce_planks", "planks_spruce");
+    copyAlias("birch_planks", "planks_birch");
+    copyAlias("jungle_planks", "planks_jungle");
+    copyAlias("acacia_planks", "planks_acacia");
+    copyAlias("dark_oak_planks", "planks_big_oak");
+    copyAlias("oak_log", "log_oak");
+    copyAlias("spruce_log", "log_spruce");
+    copyAlias("birch_log", "log_birch");
+    copyAlias("jungle_log", "log_jungle");
+    copyAlias("acacia_log", "log_acacia");
+    copyAlias("dark_oak_log", "log_big_oak");
+    copyAlias("stone_bricks", "stonebrick");
+    copyAlias("mossy_stone_bricks", "stonebrick_mossy");
+    copyAlias("cracked_stone_bricks", "stonebrick_cracked");
+    copyAlias("chiseled_stone_bricks", "stonebrick_carved");
+    copyAlias("short_grass", "tallgrass");
+    copyAlias("tall_grass", "double_plant_grass_bottom");
+    copyAlias("poppy", "flower_rose");
+    copyAlias("dandelion", "flower_dandelion");
+    copyAlias("blue_orchid", "flower_blue_orchid");
+    copyAlias("allium", "flower_allium");
+    copyAlias("azure_bluet", "flower_houstonia");
+    copyAlias("oxeye_daisy", "flower_oxeye_daisy");
+    copyAlias("cornflower", "flower_cornflower");
+    copyAlias("lily_of_the_valley", "flower_lily_of_the_valley");
+    copyAlias("wheat", "wheat_stage_7");
     copyAlias("crimson_nylium", "crimson_nylium_top");
     copyAlias("warped_nylium", "warped_nylium_top");
     copyAlias("end_stone", "end_stone");
@@ -863,12 +1084,15 @@ void BlockVisualRegistry::RebuildSync(const std::filesystem::path& worldDir) noe
     }
 
     if (mLogFn != nullptr) {
-        char buf[384]{};
+        char buf[448]{};
         std::snprintf(
             buf, sizeof(buf),
-            "[BlockVisualRegistry] epoch=%u packs=%u (user=%u) blocks=%zu biomes=%zu cutouts=%u colormaps(grass=%d,fol=%d) in %llu ms",
+            "[BlockVisualRegistry] epoch=%u packs=%u (user=%u) blocks=%zu tiles=%u (mers=%u) biomes=%zu cutouts=%u colormaps(grass=%d,fol=%d) in %llu ms",
             nextEpoch, snap->packCount, snap->userPackCount,
-            snap->blockByShortName.size(), snap->biomeById.size(),
+            snap->blockByShortName.size(),
+            snap->blockTileCount > 0u ? (snap->blockTileCount - 1u) : 0u,
+            snap->blockMersCount,
+            snap->biomeById.size(),
             snap->cutoutMaskCount > 0u ? (snap->cutoutMaskCount - 1u) : 0u,
             snap->hasGrassColormap ? 1 : 0, snap->hasFoliageColormap ? 1 : 0,
             static_cast<unsigned long long>(::GetTickCount64() - t0)
@@ -887,6 +1111,79 @@ bool BlockVisualRegistry::QueryBlockVisualByName(std::string_view fullName, Bedr
         return true;
     }
     return false;
+}
+
+bool BlockVisualRegistry::QueryBlockTileByName(std::string_view fullName, BedrockHostBlockTileV3& outTile) const noexcept {
+    outTile = {};
+    const auto snap = GetSnapshot();
+    if (!snap || fullName.empty()) return false;
+    std::string key = ToLowerAscii(StripMinecraftPrefix(fullName));
+    auto findExact = [&](const std::string& k) noexcept -> bool {
+        if (auto it = snap->blockTileByShortName.find(k); it != snap->blockTileByShortName.end()) {
+            outTile = it->second;
+            return (outTile.topTileId != 0u || outTile.sideTileId != 0u);
+        }
+        return false;
+    };
+    if (findExact(key)) return true;
+
+    // Strip waxed_ prefix for waxed copper variants
+    if (key.rfind("waxed_", 0) == 0) {
+        const std::string unwaxed = key.substr(6u);
+        if (findExact(unwaxed)) return true;
+        key = unwaxed;
+    }
+
+    // Deterministic shape-suffix fallback so stairs/slabs/walls/fences/gates/buttons inherit base block textures
+    static constexpr const char* kShapeSuffixes[] = {
+        "_double_slab", "_stairs", "_slab", "_wall", "_fence_gate", "_fence",
+        "_pressure_plate", "_button"
+    };
+    for (const char* suf : kShapeSuffixes) {
+        const size_t slen = std::strlen(suf);
+        if (key.size() > slen && key.compare(key.size() - slen, slen, suf) == 0) {
+            const std::string base = key.substr(0u, key.size() - slen);
+            if (findExact(base)) return true;
+            if (findExact(base + "_planks")) return true;
+            if (findExact(base + "s")) return true; // stone_brick -> stone_bricks / deepslate_brick -> deepslate_bricks
+            if (findExact(base + "_block")) return true;
+            if (findExact("planks_" + base)) return true;
+        }
+    }
+    // Modern dyed blocks fallback (e.g. cyan_stained_glass_pane -> glass_cyan / stained_glass_cyan)
+    if (key.ends_with("_pane") && key.size() > 5u) {
+        const std::string base = key.substr(0u, key.size() - 5u);
+        if (findExact(base)) return true;
+    }
+    return false;
+}
+
+bool BlockVisualRegistry::GetBlockTextureAtlas(
+    const uint8_t** outAlbedoRgba,
+    const uint8_t** outMersRgba,
+    uint32_t*       outTileSize,
+    uint32_t*       outTileCount,
+    uint32_t*       outEpoch
+) const noexcept {
+    std::shared_ptr<const RegistrySnapshot> snap;
+    {
+        std::lock_guard<std::mutex> lk(mSnapMutex);
+        snap = mSnapshot;
+        if (!snap || snap->albedoTilesRgba.empty() || snap->mersTilesRgba.empty()) return false;
+        bool alreadyPinned = false;
+        for (const auto& p : mPinnedCutoutSnapshots) {
+            if (p.get() == snap.get()) { alreadyPinned = true; break; }
+        }
+        if (!alreadyPinned) {
+            mPinnedCutoutSnapshots.push_back(snap);
+        }
+    }
+    if (outAlbedoRgba) *outAlbedoRgba = snap->albedoTilesRgba.data();
+    if (outMersRgba)   *outMersRgba   = snap->mersTilesRgba.data();
+    if (outTileSize)   *outTileSize   = snap->blockTileSize;
+    if (outTileCount)  *outTileCount  = snap->blockTileCount;
+    if (outEpoch)      *outEpoch      = snap->epoch;
+    return true;
 }
 
 bool BlockVisualRegistry::QueryBiomeVisualById(uint16_t biomeId, BedrockHostBiomeVisualV2& outVis) const noexcept {
