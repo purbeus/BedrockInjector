@@ -901,10 +901,20 @@ bool BlockVisualRegistry::QueryBiomeVisualById(uint16_t biomeId, BedrockHostBiom
 }
 
 bool BlockVisualRegistry::GetCutoutMaskBuffer(const uint32_t** outWords, uint32_t* outWordCount, uint32_t* outMaskCount) const noexcept {
-    const auto snap = GetSnapshot();
-    if (!snap || snap->packedCutoutMasks.empty()) return false;
-    // Note: snap stays alive as long as mSnapshot holds it; for pointer stability across reloads,
-    // keep the initial buffer pinned or let callers copy words immediately (VibrantPT uploads to GPU once).
+    std::shared_ptr<const RegistrySnapshot> snap;
+    {
+        std::lock_guard<std::mutex> lk(mSnapMutex);
+        snap = mSnapshot;
+        if (!snap || snap->packedCutoutMasks.empty()) return false;
+        // Pin the handed-out snapshot so raw C-ABI pointers never dangle if a pack reload replaces mSnapshot!
+        bool alreadyPinned = false;
+        for (const auto& p : mPinnedCutoutSnapshots) {
+            if (p.get() == snap.get()) { alreadyPinned = true; break; }
+        }
+        if (!alreadyPinned) {
+            mPinnedCutoutSnapshots.push_back(snap);
+        }
+    }
     if (outWords)     *outWords     = snap->packedCutoutMasks.data();
     if (outWordCount) *outWordCount = static_cast<uint32_t>(snap->packedCutoutMasks.size());
     if (outMaskCount) *outMaskCount = snap->cutoutMaskCount;

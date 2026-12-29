@@ -632,6 +632,9 @@ bool TryExtractLevelMetadataSync(void* levelPtr, int32_t dimId, bool hasOwGen, B
         if (IsReadableUserMemory(ld, g_Off.levelDataFastGenFlag + 4u)) {
             const auto* ldBytes = static_cast<const uint8_t*>(ld);
             TryReadStdStringSafe(ldBytes + g_Off.levelDataLevelName, out.levelName, sizeof(out.levelName));
+            if (g_Off.levelDataFlatOptions != 0u) {
+                TryReadStdStringSafe(ldBytes + g_Off.levelDataFlatOptions, out.flatLayersJson, sizeof(out.flatLayersJson));
+            }
 
             if (ldBytes[g_Off.levelDataFastGenFlag] == 1u) {
                 out.generatorType = *reinterpret_cast<const int32_t*>(ldBytes + g_Off.levelDataFastGenVal);
@@ -1336,6 +1339,139 @@ void ParseFlatSurfaceSummary(const char* flatJson, int16_t& outSurfY, uint8_t& o
     }
 }
 
+bool TryReadBlockShortNameSafe(const void* blkPtr, char* outName, size_t outCap) noexcept {
+    if (blkPtr == nullptr || outName == nullptr || outCap == 0u) return false;
+    outName[0] = '\0';
+    __try {
+        ++g_HostSehProbeDepth;
+        bool ok = false;
+        if (IsReadableUserMemory(blkPtr, g_Off.blockTypeOffset + 8u)) {
+            const void* bt = *reinterpret_cast<const void* const*>(
+                static_cast<const uint8_t*>(blkPtr) + g_Off.blockTypeOffset);
+            if (IsReadableUserMemory(bt, g_Off.blockTypeNameInfoOffset + g_Off.blockNameStrOffset + 32u)) {
+                char rawBuf[96]{};
+                const uint8_t* strPtr = static_cast<const uint8_t*>(bt) + g_Off.blockTypeNameInfoOffset + g_Off.blockNameStrOffset;
+                if (TryReadStdStringSafe(strPtr, rawBuf, sizeof(rawBuf)) && rawBuf[0] != '\0') {
+                    std::string_view sv(rawBuf);
+                    if (sv.size() > 10u && sv.substr(0u, 10u) == "minecraft:") sv.remove_prefix(10u);
+                    const size_t n = std::min(sv.size(), outCap - 1u);
+                    std::memcpy(outName, sv.data(), n);
+                    outName[n] = '\0';
+                    ok = (n > 0u);
+                }
+            }
+        }
+        --g_HostSehProbeDepth;
+        return ok;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        --g_HostSehProbeDepth;
+        outName[0] = '\0';
+        return false;
+    }
+}
+
+// Reads live FlatWorldGenerator::mPrototype BlockVolume (offset flatGenPrototypeBlocksOffset, height at flatGenPrototypeHeightOffset)
+// directly under SEH to obtain the exact topmost non-air block height, class, and active-pack RGB.
+bool TryReadFlatPrototypeSurfaceLocked(
+    const void* flatGen,
+    int16_t&    outSurfY,
+    uint8_t&    outClass,
+    uint32_t&   outTopRgb,
+    uint32_t&   outSideRgb,
+    uint8_t&    outSpanFlags
+) noexcept {
+    if (flatGen == nullptr || g_Off.flatGenPrototypeBlocksOffset == 0u || g_Off.flatGenPrototypeHeightOffset == 0u) {
+        return false;
+    }
+    const size_t needBytes = std::max(g_Off.flatGenPrototypeBlocksOffset + 24u, g_Off.flatGenPrototypeHeightOffset + 4u);
+    if (!IsReadableUserMemory(flatGen, needBytes)) return false;
+
+    const void* const* blocksPtr = nullptr;
+    uint32_t protoH = 0u;
+    size_t protoCount = 0u;
+    __try {
+        ++g_HostSehProbeDepth;
+        const auto* fg = static_cast<const uint8_t*>(flatGen);
+        blocksPtr  = *reinterpret_cast<const void* const* const*>(fg + g_Off.flatGenPrototypeBlocksOffset);
+        protoCount = *reinterpret_cast<const size_t*>(fg + g_Off.flatGenPrototypeBlocksOffset + 8u);
+        protoH     = *reinterpret_cast<const uint32_t*>(fg + g_Off.flatGenPrototypeHeightOffset);
+        --g_HostSehProbeDepth;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        --g_HostSehProbeDepth;
+        return false;
+    }
+
+    if (blocksPtr == nullptr || protoH == 0u || protoH > 512u) return false;
+    // Handle both BlockVolume (count = W*H*D) and MSVC std::vector<const Block*> (second word = end pointer)
+    const size_t vecElemCount = (protoCount > reinterpret_cast<uintptr_t>(blocksPtr))
+        ? ((protoCount - reinterpret_cast<uintptr_t>(blocksPtr)) / sizeof(const void*))
+        : protoCount;
+    const uint32_t scanH = static_cast<uint32_t>(std::min<size_t>(protoH, vecElemCount));
+    if (scanH == 0u || !IsReadableUserMemory(blocksPtr, static_cast<size_t>(scanH) * sizeof(const void*))) return false;
+
+    const void* topBlk = nullptr;
+    int32_t topIdx = -1;
+    char topName[96]{};
+    __try {
+        ++g_HostSehProbeDepth;
+        for (int32_t y = static_cast<int32_t>(scanH) - 1; y >= 0; --y) {
+            const void* blk = blocksPtr[y];
+            if (blk == nullptr) continue;
+            char nm[96]{};
+            if (!TryReadBlockShortNameSafe(blk, nm, sizeof(nm))) continue;
+            const std::string_view sv(nm);
+            if (sv == "air" || sv == "cave_air" || sv == "void_air") continue;
+            topBlk = blk;
+            topIdx = y;
+            std::memcpy(topName, nm, sizeof(topName));
+            break;
+        }
+        --g_HostSehProbeDepth;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        --g_HostSehProbeDepth;
+        return false;
+    }
+
+    if (topBlk == nullptr || topIdx < 0) return false;
+    constexpr int32_t kFlatMinY = -64;
+    outSurfY = static_cast<int16_t>(std::clamp(kFlatMinY + topIdx, -64, 319));
+
+    const std::string_view sv(topName);
+    const auto& reg = BlockVisualRegistry::Instance();
+    outSpanFlags = BEDROCK_SPAN_FLAG_SOLID;
+    if (sv.find("water") != std::string_view::npos) {
+        outClass = BEDROCK_SURFACE_WATER;
+        outSpanFlags = BEDROCK_SPAN_FLAG_WATER;
+    } else if (sv.find("red_sand") != std::string_view::npos) {
+        outClass = BEDROCK_SURFACE_RED_SAND;
+    } else if (sv.find("sand") != std::string_view::npos) {
+        outClass = BEDROCK_SURFACE_SAND;
+    } else if (sv.find("snow") != std::string_view::npos) {
+        outClass = BEDROCK_SURFACE_SNOW;
+    } else if (sv.find("ice") != std::string_view::npos) {
+        outClass = BEDROCK_SURFACE_ICE;
+    } else if (sv.find("podzol") != std::string_view::npos) {
+        outClass = BEDROCK_SURFACE_PODZOL;
+    } else if (sv.find("mycelium") != std::string_view::npos) {
+        outClass = BEDROCK_SURFACE_MYCELIUM;
+    } else if (sv.find("mud") != std::string_view::npos) {
+        outClass = BEDROCK_SURFACE_MUD;
+    } else if (sv.find("gravel") != std::string_view::npos) {
+        outClass = BEDROCK_SURFACE_GRAVEL;
+    } else if (sv.find("terracotta") != std::string_view::npos) {
+        outClass = BEDROCK_SURFACE_TERRACOTTA;
+    } else if (sv.find("grass") != std::string_view::npos) {
+        outClass = BEDROCK_SURFACE_GRASS;
+        outSpanFlags = static_cast<uint8_t>(BEDROCK_SPAN_FLAG_SOLID | BEDROCK_SPAN_FLAG_GRASS_SIDE);
+    } else {
+        outClass = BEDROCK_SURFACE_STONE;
+    }
+    const char* lookupName = (sv == "grass_block") ? "grass" : topName;
+    outTopRgb  = reg.ResolveBlockTopRgb(lookupName, (outClass == BEDROCK_SURFACE_GRASS) ? 0x79AE4Eu : 0x7D7E80u);
+    outSideRgb = reg.ResolveBlockSideRgb(lookupName, outTopRgb);
+    return true;
+}
+
 // ============================================================================
 // BedrockHostApiV1 C-ABI Exports
 // ============================================================================
@@ -1380,12 +1516,22 @@ int32_t Api_SampleTerrainGrid(
     meta.structSize = sizeof(meta);
     const bool haveMeta = (Api_GetWorldMetadata(&meta) != 0);
 
-    // 1. Flat world exact analytic path
-    if (haveMeta && meta.generatorType == 2) {
+    // 1. Flat world exact analytic path (prefer live FlatWorldGenerator::mPrototype BlockVolume!)
+    if ((haveMeta && meta.generatorType == 2) || g_FlatGenPtr != nullptr) {
         int16_t flatY = -60;
         uint8_t flatCls = BEDROCK_SURFACE_GRASS;
         uint32_t flatRgb = 0x79AE4Eu;
-        ParseFlatSurfaceSummary(meta.flatLayersJson, flatY, flatCls, flatRgb);
+        uint32_t flatSideRgb = 0x866043u;
+        uint8_t  flatSpanFlags = BEDROCK_SPAN_FLAG_SOLID;
+        bool gotProto = false;
+        ::AcquireSRWLockShared(&g_GenLock);
+        if (g_FlatGenPtr != nullptr) {
+            gotProto = TryReadFlatPrototypeSurfaceLocked(g_FlatGenPtr, flatY, flatCls, flatRgb, flatSideRgb, flatSpanFlags);
+        }
+        ::ReleaseSRWLockShared(&g_GenLock);
+        if (!gotProto) {
+            ParseFlatSurfaceSummary(meta.flatLayersJson, flatY, flatCls, flatRgb);
+        }
         const size_t n = static_cast<size_t>(gridDim) * static_cast<size_t>(gridDim);
         for (size_t i = 0u; i < n; ++i) {
             outSamples[i].surfaceY     = flatY;
@@ -2631,14 +2777,17 @@ int32_t Api_SampleColumnGridV2(
         int16_t flatY = -60;
         uint8_t flatCls = BEDROCK_SURFACE_GRASS;
         uint32_t flatRgb = BlockVisualRegistry::Instance().ResolveBlockTopRgb("grass", 0x79AE4Eu);
-        if (haveMeta && meta.flatLayersJson[0] != '\0') {
-            ParseFlatSurfaceSummary(meta.flatLayersJson, flatY, flatCls, flatRgb);
+        uint32_t sideRgb = BlockVisualRegistry::Instance().ResolveBlockSideRgb("grass", 0x866043u);
+        uint8_t  spanFlags = BEDROCK_SPAN_FLAG_SOLID;
+        if (!TryReadFlatPrototypeSurfaceLocked(g_FlatGenPtr, flatY, flatCls, flatRgb, sideRgb, spanFlags)) {
+            if (haveMeta && meta.flatLayersJson[0] != '\0') {
+                ParseFlatSurfaceSummary(meta.flatLayersJson, flatY, flatCls, flatRgb);
+            }
         }
-        const uint32_t sideRgb = BlockVisualRegistry::Instance().ResolveBlockSideRgb("grass", 0x866043u);
         for (size_t i = 0u; i < n; ++i) {
             outCols[i].spanCount = 1u;
             outCols[i].biomeId   = 1u;
-            outCols[i].spans[0]  = BedrockHostSpanV2{ -64, flatY, flatRgb, sideRgb, 1u, BEDROCK_SPAN_FLAG_SOLID, 0u };
+            outCols[i].spans[0]  = BedrockHostSpanV2{ -64, flatY, flatRgb, sideRgb, 1u, spanFlags, 0u };
         }
         ok = 1;
     } else if (dimId == 0 && g_OwGenPtr != nullptr) {

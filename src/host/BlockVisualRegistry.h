@@ -56,8 +56,9 @@ private:
 
     void RebuildSync(const std::filesystem::path& worldDir) noexcept;
 
-    mutable std::mutex                      mSnapMutex;
-    std::shared_ptr<const RegistrySnapshot> mSnapshot;
+    mutable std::mutex                                     mSnapMutex;
+    std::shared_ptr<const RegistrySnapshot>                mSnapshot;
+    mutable std::vector<std::shared_ptr<const RegistrySnapshot>> mPinnedCutoutSnapshots;
     std::atomic<uint32_t>                   mEpoch{ 0u };
     std::atomic<bool>                       mInitStarted{ false };
     std::wstring                            mLastWorldDir;
