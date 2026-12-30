@@ -938,6 +938,12 @@ void BlockVisualRegistry::RebuildSync(const std::filesystem::path& worldDir) noe
     auto isVanillaBirchLeaves = [](std::string_view n) noexcept -> bool {
         return n == "birch_leaves" || n == "leaves_birch" || n == "leaves_birch_opaque";
     };
+    auto isVanillaUntintedLeaves = [](std::string_view n) noexcept -> bool {
+        return n == "cherry_leaves" || n == "cherry_leaves_opaque" ||
+               n == "pale_oak_leaves" || n == "pale_oak_leaves_opaque" ||
+               n == "azalea_leaves" || n == "azalea_leaves_opaque" ||
+               n == "azalea_leaves_flowered" || n == "azalea_leaves_flowered_opaque";
+    };
 
     auto inferTintAndFlags = [&](std::string_view name, uint32_t /*topRgb24*/, uint8_t& outTint, uint8_t& outFlags, uint8_t& outLight) noexcept {
         outTint  = 0u;
@@ -946,18 +952,18 @@ void BlockVisualRegistry::RebuildSync(const std::filesystem::path& worldDir) noe
         if (name == "grass" || name == "grass_block") {
             outTint = 1u;
             outFlags = static_cast<uint8_t>(BEDROCK_SPAN_FLAG_SOLID | BEDROCK_SPAN_FLAG_GRASS_SIDE);
-        } else if (name.find("leaves") != std::string_view::npos) {
+        } else if (isVanillaSpruceLeaves(name)) {
+            outTint  = 4u;
             outFlags = static_cast<uint8_t>(BEDROCK_SPAN_FLAG_SOLID | BEDROCK_SPAN_FLAG_FOLIAGE);
-            if (isVanillaSpruceLeaves(name)) {
-                outTint = 4u;
-            } else if (isVanillaBirchLeaves(name)) {
-                outTint = 5u;
-            } else if (isVanillaFoliageTinted(name)) {
-                outTint = 2u;
-            } else {
-                // Cherry, pale oak, azalea, and custom add-on leaves (e.g. autumn poplar) carry authored color directly
-                outTint = 0u;
-            }
+        } else if (isVanillaBirchLeaves(name)) {
+            outTint  = 5u;
+            outFlags = static_cast<uint8_t>(BEDROCK_SPAN_FLAG_SOLID | BEDROCK_SPAN_FLAG_FOLIAGE);
+        } else if (isVanillaFoliageTinted(name)) {
+            outTint  = 2u;
+            outFlags = static_cast<uint8_t>(BEDROCK_SPAN_FLAG_SOLID | BEDROCK_SPAN_FLAG_FOLIAGE);
+        } else if (isVanillaUntintedLeaves(name)) {
+            outTint  = 0u;
+            outFlags = static_cast<uint8_t>(BEDROCK_SPAN_FLAG_SOLID | BEDROCK_SPAN_FLAG_FOLIAGE);
         } else if (name == "short_grass" || name == "tall_grass" || name == "tallgrass" ||
                    name == "double_plant_grass_top" || name == "double_plant_grass_bottom" ||
                    name == "double_plant_fern_top" || name == "double_plant_fern_bottom" ||

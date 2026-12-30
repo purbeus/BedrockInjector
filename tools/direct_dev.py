@@ -13,6 +13,8 @@ import re
 import shutil
 import subprocess
 import sys
+import threading
+import time
 from pathlib import Path
 
 PROJECTS_ROOT = Path(__file__).resolve().parent.parent.parent
@@ -119,15 +121,42 @@ def sha256_file(path: Path) -> str:
     return h.hexdigest().upper()
 
 
-def run_cmd(cmd, cwd: Path | None = None, check: bool = True) -> subprocess.CompletedProcess:
-    res = subprocess.run(cmd, cwd=str(cwd) if cwd else None, text=True, capture_output=True)
-    if check and res.returncode != 0:
-        if res.stdout:
-            print(res.stdout)
-        if res.stderr:
-            print(res.stderr, file=sys.stderr)
-        raise SystemExit(f"[ERROR] Command failed (rc={res.returncode}): {cmd}")
-    return res
+def run_cmd(cmd, cwd: Path | None = None, check: bool = True, stream: bool = False, label: str = "") -> subprocess.CompletedProcess:
+    if not stream:
+        res = subprocess.run(cmd, cwd=str(cwd) if cwd else None, text=True, capture_output=True)
+        if check and res.returncode != 0:
+            if res.stdout:
+                print(res.stdout)
+            if res.stderr:
+                print(res.stderr, file=sys.stderr)
+            raise SystemExit(f"[ERROR] Command failed (rc={res.returncode}): {cmd}")
+        return res
+    tag = label or (str(cmd[0]) if cmd else "cmd")
+    t0 = time.monotonic()
+    last_out = [t0]
+    done = threading.Event()
+    proc = subprocess.Popen(cmd, cwd=str(cwd) if cwd else None, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace")
+    def _hb():
+        while not done.wait(15.0):
+            if time.monotonic() - last_out[0] >= 14.5:
+                el = int(time.monotonic() - t0)
+                print(f"[{time.strftime('%H:%M:%S')}] ... still running {tag} (elapsed {el//60:02d}:{el%60:02d}, pid={proc.pid})", flush=True)
+    threading.Thread(target=_hb, daemon=True).start()
+    out_lines: list[str] = []
+    try:
+        assert proc.stdout is not None
+        for ln in proc.stdout:
+            last_out[0] = time.monotonic()
+            sys.stdout.write(ln)
+            sys.stdout.flush()
+            out_lines.append(ln)
+    finally:
+        proc.wait()
+        done.set()
+    full_out = "".join(out_lines)
+    if check and proc.returncode != 0:
+        raise SystemExit(f"[ERROR] Command failed (rc={proc.returncode}): {cmd}")
+    return subprocess.CompletedProcess(cmd, proc.returncode, full_out, "")
 
 
 def find_dumpbin() -> Path | None:
@@ -144,6 +173,8 @@ def find_dumpbin() -> Path | None:
 
 
 def is_process_running(exe_name: str) -> bool:
+    if os.name != "nt":
+        return False
     res = subprocess.run(["tasklist", "/FI", f"IMAGENAME eq {exe_name}", "/NH"], text=True, capture_output=True)
     return exe_name.lower() in (res.stdout or "").lower()
 
@@ -170,8 +201,28 @@ def safe_copy(src: Path, dst: Path) -> None:
         shutil.copy2(src, dst)
 
 
-def verify_binary_deps_and_exports(dumpbin: Path, bin_path: Path, expected_export: str | None = None) -> None:
-    res = run_cmd([str(dumpbin), "/NOLOGO", "/DEPENDENTS", str(bin_path)])
+def verify_binary_deps_and_exports(inspector: Path, bin_path: Path, expected_export: str | None = None) -> None:
+    if "llvm-objdump" in inspector.name.lower():
+        res = run_cmd([str(inspector), "-p", str(bin_path)])
+        imp_start = res.stdout.find("The Import Tables:")
+        exp_start = res.stdout.find("Export Table:")
+        if imp_start >= 0:
+            imp_txt = res.stdout[imp_start:exp_start] if exp_start > imp_start else res.stdout[imp_start:]
+        else:
+            imp_txt = res.stdout[:exp_start] if exp_start >= 0 else res.stdout
+        for m in re.finditer(r"^\s*DLL Name:\s*(\S+\.dll)\s*$", imp_txt, re.IGNORECASE | re.MULTILINE):
+            s = m.group(1).strip()
+            lo = s.lower()
+            if lo in ALLOWED_SYS_DLLS or lo.startswith(ALLOWED_DEP_PREFIXES):
+                continue
+            raise SystemExit(f"[ERROR] Unexpected non-system DLL import in {bin_path.name}: {s}")
+        if expected_export:
+            exp_idx = res.stdout.find("Export Table:")
+            exp_txt = res.stdout[exp_idx:] if exp_idx >= 0 else res.stdout
+            if not re.search(rf"\b{re.escape(expected_export)}\b", exp_txt):
+                raise SystemExit(f"[ERROR] Missing export {expected_export} in {bin_path.name}")
+        return
+    res = run_cmd([str(inspector), "/NOLOGO", "/DEPENDENTS", str(bin_path)])
     for ln in res.stdout.splitlines():
         s = ln.strip()
         lo = s.lower()
@@ -181,7 +232,7 @@ def verify_binary_deps_and_exports(dumpbin: Path, bin_path: Path, expected_expor
             continue
         raise SystemExit(f"[ERROR] Unexpected non-system DLL import in {bin_path.name}: {s}")
     if expected_export:
-        exp = run_cmd([str(dumpbin), "/NOLOGO", "/EXPORTS", str(bin_path)])
+        exp = run_cmd([str(inspector), "/NOLOGO", "/EXPORTS", str(bin_path)])
         if not re.search(rf"\b{re.escape(expected_export)}\b", exp.stdout):
             raise SystemExit(f"[ERROR] Missing export {expected_export} in {bin_path.name}")
 
@@ -216,14 +267,23 @@ def cmd_build(args) -> int:
     if not XMAKE_EXE.is_file():
         raise SystemExit(f"[ERROR] xmake not found at {XMAKE_EXE}")
 
+    def ensure_xwin_cfg(repo_cwd: Path, sub_p: str | None = None) -> None:
+        if os.name == "nt":
+            return
+        cfg_cmd = [str(XMAKE_EXE), "f"]
+        if sub_p:
+            cfg_cmd.extend(["-P", sub_p])
+        cfg_cmd.extend(["-p", "windows", "-a", "x64", "--toolchain=xwin-clang-cl", "-m", "release", "-y"])
+        run_cmd(cfg_cmd, cwd=repo_cwd, stream=True, label=f"xmake config {repo_cwd.name}")
+
     built_bins: list[tuple[Path, Path, str | None]] = []
     extra_copies: list[tuple[Path, Path]] = []
     dir_copies: list[tuple[Path, Path]] = []
 
     if "injector" in targets:
-        print("[direct_dev] Building BedrockInjector (exe, launcher, dll, proxy)...")
-        res = run_cmd([str(XMAKE_EXE), "build", "BedrockInjector", "BedrockLauncher", "BedrockInjectorDll", "BedrockProxyVersion"], cwd=REPOS["injector"])
-        print(res.stdout.strip())
+        print("[direct_dev] Building BedrockInjector (exe, launcher, dll, proxy)...", flush=True)
+        ensure_xwin_cfg(REPOS["injector"])
+        run_cmd([str(XMAKE_EXE), "build", "BedrockInjector", "BedrockLauncher", "BedrockInjectorDll", "BedrockProxyVersion"], cwd=REPOS["injector"], stream=True, label="BedrockInjector")
         rel = REPOS["injector"] / "build" / "windows" / "x64" / "release"
         built_bins.extend([
             (rel / "BedrockInjector.exe", RUNTIME_DIR / "BedrockInjector.exe", None),
@@ -251,9 +311,9 @@ def cmd_build(args) -> int:
                 extra_copies.append((bp, RUNTIME_DIR / bat))
 
     if "vibrantpt" in targets:
-        print("[direct_dev] Building VibrantPT (DXIL + DLL)...")
-        res = run_cmd([str(XMAKE_EXE), "build", "-P", "mod", "VibrantPT"], cwd=REPOS["vibrantpt"])
-        print(res.stdout.strip())
+        print("[direct_dev] Building VibrantPT (DXIL + DLL)...", flush=True)
+        ensure_xwin_cfg(REPOS["vibrantpt"], "mod")
+        run_cmd([str(XMAKE_EXE), "build", "-P", "mod", "VibrantPT"], cwd=REPOS["vibrantpt"], stream=True, label="VibrantPT")
         rel = REPOS["vibrantpt"] / "build" / "windows" / "x64" / "release"
         if not (rel / "VibrantPT.dll").is_file() and (REPOS["vibrantpt"] / "mod" / "build" / "windows" / "x64" / "release" / "VibrantPT.dll").is_file():
             rel = REPOS["vibrantpt"] / "mod" / "build" / "windows" / "x64" / "release"
@@ -271,9 +331,9 @@ def cmd_build(args) -> int:
                     break
 
     if "lod" in targets:
-        print("[direct_dev] Building BedrockLOD (DLL + Seeder)...")
-        res = run_cmd([str(XMAKE_EXE), "build", "-P", "mod", "BedrockLOD", "BedrockLOD-Seeder"], cwd=REPOS["lod"])
-        print(res.stdout.strip())
+        print("[direct_dev] Building BedrockLOD (DLL + Seeder)...", flush=True)
+        ensure_xwin_cfg(REPOS["lod"], "mod")
+        run_cmd([str(XMAKE_EXE), "build", "-P", "mod", "BedrockLOD", "BedrockLOD-Seeder"], cwd=REPOS["lod"], stream=True, label="BedrockLOD")
         rel = REPOS["lod"] / "build" / "windows" / "x64" / "release"
         if not (rel / "BedrockLOD.dll").is_file() and (REPOS["lod"] / "mod" / "build" / "windows" / "x64" / "release" / "BedrockLOD.dll").is_file():
             rel = REPOS["lod"] / "mod" / "build" / "windows" / "x64" / "release"
@@ -288,13 +348,19 @@ def cmd_build(args) -> int:
         if lod_off.is_file():
             extra_copies.append((lod_off, RUNTIME_DIR / "BedrockLOD" / "offsets.json"))
 
-    # 3. Verify imports & exports via dumpbin BEFORE staging anything
-    dumpbin = find_dumpbin()
-    if dumpbin is None:
-        raise SystemExit("[ERROR] dumpbin.exe not found in Visual Studio installation.")
+    # 3. Verify imports & exports via dumpbin (Windows) or llvm-objdump (Linux cross-compile)
+    if os.name == "nt":
+        inspector = find_dumpbin()
+        if inspector is None:
+            raise SystemExit("[ERROR] dumpbin.exe not found in Visual Studio installation.")
+    else:
+        lo_bin = shutil.which("llvm-objdump")
+        if not lo_bin:
+            raise SystemExit("[ERROR] llvm-objdump not found in PATH for Linux PE verification.")
+        inspector = Path(lo_bin)
     for src, _, exp in built_bins:
-        verify_binary_deps_and_exports(dumpbin, src, exp)
-    print(f"[direct_dev] dumpbin verified 0 forbidden imports & required exports across {len(built_bins)} binary(s).")
+        verify_binary_deps_and_exports(inspector, src, exp)
+    print(f"[direct_dev] {inspector.name} verified 0 forbidden imports & required exports across {len(built_bins)} binary(s).", flush=True)
 
     # 4. Stage files & verify exact SHA-256 parity
     RUNTIME_DIR.mkdir(parents=True, exist_ok=True)
@@ -336,8 +402,8 @@ def cmd_build(args) -> int:
         kb = dst.stat().st_size / 1024.0
         print(f"  {dst.name:24s} {kb:8.1f} KB  SHA256={h_dst}")
 
-    # 5. Refresh AppContainer ACLs (/L avoids traversing symlinks)
-    if not args.no_acl:
+    # 5. Refresh AppContainer ACLs (/L avoids traversing symlinks; Windows-only)
+    if not args.no_acl and os.name == "nt":
         (RUNTIME_DIR / "logs").mkdir(parents=True, exist_ok=True)
         (RUNTIME_DIR / "lod_cache").mkdir(parents=True, exist_ok=True)
         for path, perm in (
