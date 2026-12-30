@@ -1096,6 +1096,8 @@ void BlockVisualRegistry::RebuildSync(const std::filesystem::path& worldDir) noe
     copyAlias("wooden_door_top", "door_wood_upper");
     copyAlias("wooden_door_bottom", "door_wood_lower");
     copyAlias("oak_trapdoor", "trapdoor");
+    copyAlias("iron_chain", "chain");
+    copyAlias("chain", "iron_chain");
     copyAlias("poppy", "flower_rose");
     copyAlias("dandelion", "flower_dandelion");
     copyAlias("blue_orchid", "flower_blue_orchid");
