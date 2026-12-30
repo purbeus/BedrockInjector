@@ -33,7 +33,7 @@
 namespace bedrockinjector {
 namespace {
 
-constexpr const char* kDefaultAppVersion = "1.1.12";
+constexpr const char* kDefaultAppVersion = "1.1.13";
 constexpr const char* kDefaultUpdateRepo = "purbeus/BedrockInjector";
 
 constexpr int kIdChkVibrantPt   = 101;
@@ -1741,6 +1741,18 @@ std::vector<std::string> ReadFileLinesCapped(const std::filesystem::path& path, 
     return lines;
 }
 
+std::vector<std::string> ReadFileHeadLines(const std::filesystem::path& path, size_t maxLines = 80u) {
+    std::vector<std::string> lines;
+    std::ifstream in(path, std::ios::in | std::ios::binary);
+    if (!in.is_open()) return lines;
+    std::string line;
+    while (lines.size() < maxLines && std::getline(in, line)) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        lines.push_back(std::move(line));
+    }
+    return lines;
+}
+
 std::vector<std::string> FilterMatchingTail(
     const std::vector<std::string>& lines,
     const std::vector<const char*>& patterns,
@@ -1812,15 +1824,21 @@ void HandleSubmitLogs(HWND hwnd) {
     std::string primaryGpu;
     const std::string hwBlock = ProbeHardwareSummary(primaryGpu);
 
-    const auto calibLines = ReadFileLinesCapped(g_State.logsDir / L"vibrantpt_calibration.log");
+    const auto calibPath  = g_State.logsDir / L"vibrantpt_calibration.log";
+    const auto calibHead  = ReadFileHeadLines(calibPath, 80u);
+    const auto calibLines = ReadFileLinesCapped(calibPath);
     const auto hitchLines = ReadFileLinesCapped(g_State.logsDir / L"vibrantpt_hitch.log");
     const auto injLines   = ReadFileLinesCapped(g_State.logsDir / L"bedrockinjector.log");
     const auto crashLines = ReadFileLinesCapped(g_State.logsDir / L"bedrockinjector_crash.log");
 
-    const auto vptHw       = FilterMatchingTail(calibLines, { "[VPT_HW]" }, 2u);
-    const auto vptSettings = FilterMatchingTail(calibLines, { "[VPT_SETTINGS]" }, 4u);
-    const auto vptPerf     = FilterMatchingTail(calibLines, { "[VPT_PERF]", "[VPT_PERF_FINAL]" }, 6u);
-    const auto vptMeta     = FilterMatchingTail(calibLines, { "[SL_FEATURES]", "[SWAPCHAIN_DESC]", "[PRESENT_PACE]", "[D3D12_DEVICE_REMOVED]", "[BLAS_STAGE_FAIL]", "[RD_SPLICE_WARN]" }, 8u);
+    auto vptHw       = FilterMatchingTail(calibLines, { "[VPT_HW]" }, 2u);
+    if (vptHw.empty()) vptHw = FilterMatchingTail(calibHead, { "[VPT_HW]" }, 2u);
+    auto vptSettings = FilterMatchingTail(calibLines, { "[VPT_SETTINGS]" }, 4u);
+    if (vptSettings.empty()) vptSettings = FilterMatchingTail(calibHead, { "[VPT_SETTINGS]" }, 4u);
+    const auto vptPerf     = FilterMatchingTail(calibLines, { "[VPT_PERF]", "[VPT_PERF_FINAL]" }, 12u);
+    const auto vptPerfIdle = vptPerf.empty() ? FilterMatchingTail(calibLines, { "[VPT_PERF_IDLE]" }, 4u) : std::vector<std::string>{};
+    auto vptMeta     = FilterMatchingTail(calibLines, { "[SL_FEATURES]", "[SWAPCHAIN_DESC]", "[PRESENT_PACE]", "[D3D12_DEVICE_REMOVED]", "[BLAS_STAGE_FAIL]", "[RD_SPLICE_WARN]" }, 8u);
+    if (vptMeta.empty()) vptMeta = FilterMatchingTail(calibHead, { "[SL_FEATURES]", "[SWAPCHAIN_DESC]", "[PRESENT_PACE]" }, 4u);
     const auto lodStats    = FilterMatchingTail(injLines,   { "[HorizonStats]", "[HorizonShadow]", "[HorizonRenderer]", "[LodGpuArena]" }, 8u);
     const auto injErrors   = FilterMatchingTail(injLines,   { "[ERROR]", "[WARN]", "FAILED", "crash", "Exception" }, 12u);
 
@@ -1835,6 +1853,10 @@ void HandleSubmitLogs(HWND hwnd) {
     if (!vptPerf.empty()) {
         summary << "### VibrantPT Performance Telemetry (`[VPT_PERF]`)\n```text\n";
         for (const auto& l : vptPerf) summary << l << "\n";
+        summary << "```\n\n";
+    } else if (!vptPerfIdle.empty()) {
+        summary << "### VibrantPT Idle / Low-Power Telemetry (`[VPT_PERF_IDLE]`)\n```text\n";
+        for (const auto& l : vptPerfIdle) summary << l << "\n";
         summary << "```\n\n";
     }
     if (!lodStats.empty()) {

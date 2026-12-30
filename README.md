@@ -1,4 +1,4 @@
-# BedrockInjector (`v1.1.12`)
+# BedrockInjector (`v1.1.13`)
 
 Shared native multi-mod CLI injector (`BedrockInjector.exe`), Win32 GUI launcher (`BedrockLauncher.exe`), and priority-5 shared host runtime (`BedrockInjector.dll`) for retail **Minecraft Bedrock `1.26.7101.0`** (`6B1C57C1_149EE000`).
 
