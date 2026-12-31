@@ -257,8 +257,9 @@ DWORD WINAPI ProxyLoaderThread(LPVOID lpParam) {
         AppendProxyLog(logsDir, "WARN", "bedrock_mods.json not found/invalid; using default priority order (5 -> 10 -> 20)");
     }
 
-    // Under WineGDK / Steam Deck, VibrantPT requires NVIDIA DXR + Streamline unless explicitly opted in.
-    const bool allowVptUnderWine = EnvFlagIsOne(L"BEDROCK_PROXY_ENABLE_VIBRANTPT");
+    // Honor bedrock_mods.json across Windows & WineGDK/Steam Deck (CrossVendorUpscaler FSR/XeSS + vkd3d-proton DXR 1.1).
+    // Optional emergency kill-switch: set BEDROCK_PROXY_DISABLE_VIBRANTPT=1 to skip VibrantPT.
+    const bool disableVpt = EnvFlagIsOne(L"BEDROCK_PROXY_DISABLE_VIBRANTPT");
     uint32_t loadedCount = 0u;
 
     for (size_t i = 0u; i < manifest.mods.size(); ++i) {
@@ -267,8 +268,8 @@ DWORD WINAPI ProxyLoaderThread(LPVOID lpParam) {
             AppendProxyLog(logsDir, "INFO", "Skip disabled mod: " + mod.name);
             continue;
         }
-        if (underWine && !allowVptUnderWine && mod.id == "vibrantpt") {
-            AppendProxyLog(logsDir, "INFO", "WineGDK mode: skipping VibrantPT (set BEDROCK_PROXY_ENABLE_VIBRANTPT=1 to force)");
+        if (disableVpt && mod.id == "vibrantpt") {
+            AppendProxyLog(logsDir, "INFO", "BEDROCK_PROXY_DISABLE_VIBRANTPT=1: skipping VibrantPT");
             continue;
         }
 
