@@ -254,6 +254,17 @@ for item in BedrockInjector.dll bedrock_mods.json offsets.json VibrantPT Bedrock
 done
 cp -f "${SUITE_ROOT}/bedrock_mods.json" "${GAME_DIR}/bedrock_mods.json"
 
+# Copy optional cross-vendor upscaler DLLs (AMD FSR / Intel XeSS) if supplied in SteamDeck/ or VibrantPT/
+for dll in amd_fidelityfx_loader_dx12.dll amd_fidelityfx_upscaler_dx12.dll amd_fidelityfx_dx12.dll libxess.dll; do
+    if [[ -f "${SCRIPT_DIR}/${dll}" ]]; then
+        cp -f "${SCRIPT_DIR}/${dll}" "${GAME_DIR}/BedrockRuntime/VibrantPT/${dll}"
+        echo "  [Upscaler] Installed optional ${dll} from SteamDeck/"
+    elif [[ -f "${SUITE_ROOT}/VibrantPT/${dll}" ]]; then
+        cp -f "${SUITE_ROOT}/VibrantPT/${dll}" "${GAME_DIR}/BedrockRuntime/VibrantPT/${dll}"
+        echo "  [Upscaler] Installed optional ${dll} from VibrantPT/"
+    fi
+done
+
 echo "[3/3] Done! Add this Steam / Lutris / BedrockOnLinux launch option:"
 echo ""
 echo '  WINEDLLOVERRIDES="version=n,b" %command%'
