@@ -41,12 +41,13 @@ def detect_is_v2_branch() -> bool:
 
 def build_binary_parity(runtime_dir: Path) -> list[tuple[Path, Path, str]]:
     return [
-        (REPOS["BedrockInjector"] / "build/windows/x64/release/BedrockInjector.exe", runtime_dir / "BedrockInjector.exe",                 "BedrockInjector.exe"),
-        (REPOS["BedrockInjector"] / "build/windows/x64/release/BedrockLauncher.exe", runtime_dir / "BedrockLauncher.exe",                 "BedrockLauncher.exe"),
-        (REPOS["BedrockInjector"] / "build/windows/x64/release/BedrockInjector.dll", runtime_dir / "BedrockInjector.dll",                 "BedrockInjector.dll"),
-        (REPOS["VibrantPT"]       / "build/windows/x64/release/VibrantPT.dll",       runtime_dir / "VibrantPT/VibrantPT.dll",             "VibrantPT/VibrantPT.dll"),
-        (REPOS["BedrockLOD"]      / "build/windows/x64/release/BedrockLOD.dll",      runtime_dir / "BedrockLOD/BedrockLOD.dll",           "BedrockLOD/BedrockLOD.dll"),
-        (REPOS["BedrockLOD"]      / "build/windows/x64/release/BedrockLOD-Seeder.exe", runtime_dir / "BedrockLOD/BedrockLOD-Seeder.exe",  "BedrockLOD/BedrockLOD-Seeder.exe"),
+        (REPOS["BedrockInjector"] / "build/windows/x64/release/BedrockInjector.exe",  runtime_dir / "BedrockInjector.exe",                 "BedrockInjector.exe"),
+        (REPOS["BedrockInjector"] / "build/windows/x64/release/BedrockLauncher.exe",  runtime_dir / "BedrockLauncher.exe",                 "BedrockLauncher.exe"),
+        (REPOS["BedrockInjector"] / "build/windows/x64/release/BedrockInjector.dll",  runtime_dir / "BedrockInjector.dll",                 "BedrockInjector.dll"),
+        (REPOS["BedrockInjector"] / "build/windows/x64/release/version.dll",          runtime_dir / "proxy/version.dll",                   "SteamDeck/version.dll"),
+        (REPOS["VibrantPT"]       / "build/windows/x64/release/VibrantPT.dll",        runtime_dir / "VibrantPT/VibrantPT.dll",             "VibrantPT/VibrantPT.dll"),
+        (REPOS["BedrockLOD"]      / "build/windows/x64/release/BedrockLOD.dll",       runtime_dir / "BedrockLOD/BedrockLOD.dll",           "BedrockLOD/BedrockLOD.dll"),
+        (REPOS["BedrockLOD"]      / "build/windows/x64/release/BedrockLOD-Seeder.exe", runtime_dir / "BedrockLOD/BedrockLOD-Seeder.exe", "BedrockLOD/BedrockLOD-Seeder.exe"),
     ]
 
 STREAMLINE_DLLS = [
@@ -209,10 +210,87 @@ README_INSTALL_TXT = r"""=======================================================
        * 8-12 GB+ Desktop GPU: 16 to 26 chunks native + 256 to 512 chunks BedrockLOD
 
 5. IN-GAME CONTROLS & DIAGNOSTICS
-   - F8 : Open/close VibrantPT Control Panel (Path Tracing, DLSS-RR, Style Packs, BedrockLOD tab)
+   - F8 : Open/close VibrantPT Control Panel (Path Tracing, DLSS-RR / FSR / XeSS, Style Packs, BedrockLOD tab)
    - F9 : Open/close BedrockLOD Horizon Panel (LOD Render Distance, Distant Shadows, HostWorldGen)
    - Logs: check logs\bedrockinjector.log and logs\bedrockinjector_crash.log (if any).
    - Offline Seeder: use BedrockLauncher's "Run LevelDB Seeder" button to pre-seed large local saves.
+   - Steam Deck / Linux (WineGDK / BedrockOnLinux): see SteamDeck\README_STEAMDECK.txt.
+"""
+
+STEAMDECK_INSTALL_SH = r"""#!/usr/bin/env bash
+set -euo pipefail
+
+# Non-destructive Steam Deck / BedrockOnLinux installer for BedrockInjector Suite v2.0
+# Places version.dll + BedrockRuntime files alongside Minecraft.Windows.exe without touching dxgi.dll.
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+SUITE_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+
+if [[ $# -lt 1 ]]; then
+    echo "Usage: $0 <path-to-Minecraft-Windows-exe-directory>"
+    echo "Example: $0 \"\$HOME/Games/BedrockOnLinux/Minecraft\""
+    exit 1
+fi
+
+GAME_DIR="$(cd "$1" && pwd)"
+if [[ ! -f "${GAME_DIR}/Minecraft.Windows.exe" ]]; then
+    echo "[ERROR] Minecraft.Windows.exe not found in: ${GAME_DIR}"
+    exit 1
+fi
+
+if [[ -e "${GAME_DIR}/dxgi.dll" ]]; then
+    echo "[INFO] Detected existing dxgi.dll (e.g. OptiScaler) — leaving dxgi.dll completely untouched."
+fi
+
+echo "[1/3] Installing version.dll proxy loader into ${GAME_DIR}..."
+cp -f "${SCRIPT_DIR}/version.dll" "${GAME_DIR}/version.dll"
+
+echo "[2/3] Linking/copying BedrockInjector runtime into ${GAME_DIR}/BedrockRuntime..."
+mkdir -p "${GAME_DIR}/BedrockRuntime/logs" "${GAME_DIR}/BedrockRuntime/lod_cache"
+for item in BedrockInjector.dll bedrock_mods.json offsets.json VibrantPT BedrockLOD; do
+    if [[ -e "${SUITE_ROOT}/${item}" ]]; then
+        cp -rf "${SUITE_ROOT}/${item}" "${GAME_DIR}/BedrockRuntime/"
+    fi
+done
+cp -f "${SUITE_ROOT}/bedrock_mods.json" "${GAME_DIR}/bedrock_mods.json"
+
+echo "[3/3] Done! Add this Steam / Lutris / BedrockOnLinux launch option:"
+echo ""
+echo '  WINEDLLOVERRIDES="version=n,b" %command%'
+echo ""
+echo "Recommended on Steam Deck (RDNA 2, 15W): Graphics Mode = Simple, AMD FSR or Intel XeSS."
+"""
+
+README_STEAMDECK_TXT = r"""================================================================================
+  BedrockInjector Suite v2.0 — Steam Deck / WineGDK / BedrockOnLinux Guide
+  Target: Retail Minecraft Bedrock 1.26.7101.0 under WineGDK / Proton
+================================================================================
+
+1. QUICK INSTALL (NON-DESTRUCTIVE)
+   Extract the release ZIP to a folder on your Steam Deck (e.g. ~/BedrockSuite)
+   and run:
+     chmod +x ~/BedrockSuite/SteamDeck/install_steamdeck_bedrockonlinux.sh
+     ~/BedrockSuite/SteamDeck/install_steamdeck_bedrockonlinux.sh "/path/to/MinecraftDir"
+
+   This installs SteamDeck/version.dll (17 System32 ordinals) beside
+   Minecraft.Windows.exe and NEVER touches dxgi.dll (OptiScaler safe).
+
+2. REQUIRED LAUNCH OPTION
+   Set your Steam / BedrockOnLinux launch options to:
+     WINEDLLOVERRIDES="version=n,b" %command%
+
+3. GRAPHICS & UPSCALER NOTES (RDNA 2 / VAN GOGH)
+   - Zero NVIDIA DLLs required: under Wine/Proton, VibrantPT automatically
+     bypasses sl.interposer.dll and activates CrossVendorUpscaler (AMD FSR or
+     Intel XeSS) paired with the built-in RR-free Demodulated SVGF denoiser.
+   - Optional Upscaler DLLs: drop amd_fidelityfx_upscaler_dx12.dll (FSR 3.1.6+)
+     or libxess.dll (XeSS DP4a) into BedrockRuntime/VibrantPT/ for temporal
+     upscaling; without them, VibrantPT cleanly runs SVGF + native passthrough.
+   - Recommended Mode: Simple Graphics Mode (GPU-driven Track 1 terrain +
+     unified actor G-buffer + Handheld15W / LowVram4GB profile: <= 340 MB
+     VibrantPT, <= 96 MB BedrockLOD).
+   - Check BedrockRuntime/logs/bedrockinjector_proxy.log to confirm priority
+     load order: BedrockInjector.dll (5) -> VibrantPT.dll (10) -> BedrockLOD.dll (20).
 """
 
 
@@ -273,6 +351,7 @@ def main() -> int:
     ap.add_argument("--tag", required=True, help="Release tag (e.g., v1.0.0 or v2.0-phase0)")
     ap.add_argument("--git-release", action="store_true", help="Tag and push all 3 repos (main only unless --v2)")
     ap.add_argument("--no-open", action="store_true", help="Do not open Explorer highlighting the output ZIP")
+    ap.add_argument("--dry-run", action="store_true", help="Validate ABI, SHA-256 parity, configs, and Steam Deck bundle without writing ZIP")
     ap.add_argument("--v2", action="store_true", help="Package from BedrockRuntime_v2 into Releases_v2")
     ap.add_argument("--runtime-dir", default=None, help="Explicit runtime directory override")
     ap.add_argument("--out-dir", default=None, help="Explicit release output directory override")
@@ -298,8 +377,8 @@ def main() -> int:
             res = run_cmd([sys.executable, str(abi_script)], cwd=REPOS[repo_name])
             print(res.stdout.strip())
 
-    # 1. Verify built-vs-staged SHA-256 parity across all 6 binaries
-    print("[release] Verifying built == staged SHA-256 parity across all 6 binaries...")
+    # 1. Verify built-vs-staged SHA-256 parity across all 7 binaries (including version.dll proxy)
+    print(f"[release] Verifying built == staged SHA-256 parity across all {len(BINARY_PARITY)} binaries...")
     staged_hashes: dict[str, str] = {}
     for built, staged, arc in BINARY_PARITY:
         if not built.is_file():
@@ -329,6 +408,11 @@ def main() -> int:
         (RUNTIME_DIR / "VibrantPT/vibrantpt_clouds.json", "VibrantPT/vibrantpt_clouds.json"),
         (RUNTIME_DIR / "BedrockLOD/offsets.json",      "BedrockLOD/offsets.json"),
     ]
+    mat_props = RUNTIME_DIR / "VibrantPT/material_properties.json"
+    if not mat_props.is_file():
+        mat_props = REPOS["VibrantPT"] / "mod/config/material_properties.json"
+    if mat_props.is_file():
+        portable_files.append((mat_props, "VibrantPT/material_properties.json"))
     for fp, arc in portable_files:
         if not fp.is_file():
             raise SystemExit(f"[ERROR] Missing required config: {fp}")
@@ -343,6 +427,11 @@ def main() -> int:
                 if f.suffix.lower() in (".json", ".hlsli", ".hlsl", ".txt", ".md"):
                     assert_portable_text(f)
                 portable_files.append((f, f"VibrantPT/{f.relative_to(vpt_rt).as_posix()}"))
+
+    if args.dry_run:
+        print(f"[release] DRY RUN OK: {len(BINARY_PARITY)} binaries, {len(STREAMLINE_DLLS)} Streamline DLLs, "
+              f"{len(portable_files)} portable configs/packs, plus SteamDeck/ (version.dll, install_steamdeck_bedrockonlinux.sh, README_STEAMDECK.txt).")
+        return 0
 
     # 4. Build ZIP atomically + SHA256SUMS.txt
     RELEASES_DIR.mkdir(parents=True, exist_ok=True)
@@ -382,6 +471,14 @@ def main() -> int:
             readme_bytes = README_INSTALL_TXT.replace("\n", "\r\n").encode("utf-8")
             zf.writestr("README_INSTALL.txt", readme_bytes)
             arc_entries.append(("README_INSTALL.txt", hashlib.sha256(readme_bytes).hexdigest().upper()))
+
+            sd_sh_bytes = STEAMDECK_INSTALL_SH.replace("\r\n", "\n").encode("utf-8")
+            zf.writestr("SteamDeck/install_steamdeck_bedrockonlinux.sh", sd_sh_bytes)
+            arc_entries.append(("SteamDeck/install_steamdeck_bedrockonlinux.sh", hashlib.sha256(sd_sh_bytes).hexdigest().upper()))
+
+            sd_readme_bytes = README_STEAMDECK_TXT.replace("\r\n", "\n").encode("utf-8")
+            zf.writestr("SteamDeck/README_STEAMDECK.txt", sd_readme_bytes)
+            arc_entries.append(("SteamDeck/README_STEAMDECK.txt", hashlib.sha256(sd_readme_bytes).hexdigest().upper()))
 
             ver_str = tag.lstrip("vV") or tag
             ver_bytes = (ver_str + "\n").encode("utf-8")

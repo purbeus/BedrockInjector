@@ -78,7 +78,9 @@ void ResampleToTile16(const DecodedImage& img, uint8_t outRgba[kBlockTileSize * 
         std::memset(outRgba, 0, kBlockTileSize * kBlockTileSize * 4u);
         return;
     }
-    if (img.width == kBlockTileSize && img.height == kBlockTileSize) {
+    // Sample frame 0 for vertical animation strips (e.g. 16x48 lantern, 16x64 campfire_log_lit, 16x80 sea_lantern)
+    const uint32_t effH = (img.height > img.width && (img.height % img.width) == 0u) ? img.width : img.height;
+    if (img.width == kBlockTileSize && effH == kBlockTileSize) {
         std::memcpy(outRgba, img.rgba.data(), kBlockTileSize * kBlockTileSize * 4u);
         if (forceAlphaZero) {
             for (uint32_t p = 0u; p < kBlockTileSize * kBlockTileSize; ++p) outRgba[p * 4u + 3u] = 0u;
@@ -86,13 +88,13 @@ void ResampleToTile16(const DecodedImage& img, uint8_t outRgba[kBlockTileSize * 
         return;
     }
     for (uint32_t ty = 0u; ty < kBlockTileSize; ++ty) {
-        const uint32_t sy0 = (ty * img.height) / kBlockTileSize;
-        const uint32_t sy1 = std::max(sy0 + 1u, ((ty + 1u) * img.height) / kBlockTileSize);
+        const uint32_t sy0 = (ty * effH) / kBlockTileSize;
+        const uint32_t sy1 = std::max(sy0 + 1u, ((ty + 1u) * effH) / kBlockTileSize);
         for (uint32_t tx = 0u; tx < kBlockTileSize; ++tx) {
             const uint32_t sx0 = (tx * img.width) / kBlockTileSize;
             const uint32_t sx1 = std::max(sx0 + 1u, ((tx + 1u) * img.width) / kBlockTileSize);
             uint32_t r = 0u, g = 0u, b = 0u, a = 0u, cnt = 0u;
-            for (uint32_t sy = sy0; sy < sy1 && sy < img.height; ++sy) {
+            for (uint32_t sy = sy0; sy < sy1 && sy < effH; ++sy) {
                 for (uint32_t sx = sx0; sx < sx1 && sx < img.width; ++sx) {
                     const size_t idx = (static_cast<size_t>(sy) * img.width + sx) * 4u;
                     r += img.rgba[idx + 0u];
@@ -646,14 +648,15 @@ void BlockVisualRegistry::RebuildSync(const std::filesystem::path& worldDir) noe
             ++userPacksApplied;
         }
     };
-    for (const auto& pe : activeGlobalPacks) {
-        pushPackWithSubpack(pe);
+    // Bedrock lists global/world packs highest-priority first (index 0 on top) -> layer in reverse!
+    for (auto it = activeGlobalPacks.rbegin(); it != activeGlobalPacks.rend(); ++it) {
+        pushPackWithSubpack(*it);
     }
     if (!worldDir.empty() && std::filesystem::is_directory(worldDir, ec)) {
         IndexPackDirectoryByUuid(worldDir / L"resource_packs", uuidToDir, 2);
         const auto worldPacks = ParsePackOrderEntries(worldDir / L"world_resource_packs.json");
-        for (const auto& pe : worldPacks) {
-            pushPackWithSubpack(pe);
+        for (auto it = worldPacks.rbegin(); it != worldPacks.rend(); ++it) {
+            pushPackWithSubpack(*it);
         }
     }
 
@@ -674,6 +677,8 @@ void BlockVisualRegistry::RebuildSync(const std::filesystem::path& worldDir) noe
     RawImgBytes foliageColormapRaw{};
     std::unordered_map<std::string, std::string>  texKeyToStem;
     std::unordered_map<std::string, BlockTexKeys> blockToTexKeys;
+    std::unordered_map<std::string, std::string>  stemToRelDir;
+    std::unordered_map<std::string, std::string>  merStemToRelDir;
 
     auto ingestStemBytes = [&](const std::string& stem, const uint8_t* ptr, size_t sz, bool isTga) {
         if (stem.ends_with("_mers") && stem.size() > 5u) {
@@ -757,9 +762,39 @@ void BlockVisualRegistry::RebuildSync(const std::filesystem::path& worldDir) noe
                 const bool isTga = (ext == ".tga");
                 if (!isPng && !isTga) continue;
                 const std::string stem = ToLowerAscii(f.path().stem().string());
+                std::error_code relEc;
+                auto relP = std::filesystem::relative(f.path().parent_path(), blkDir, relEc);
+                std::string relDir = relEc ? std::string() : ToLowerAscii(relP.generic_string());
+                if (relDir == ".") relDir.clear();
+                const bool isMerFile = stem.ends_with("_mer") || stem.ends_with("_mers");
+                const bool isStandardVanillaSubdir =
+                    (relDir == "deepslate" || relDir == "candles" || relDir == "huge_fungus" ||
+                     relDir == "copper" || relDir == "sculk");
+                if (!relDir.empty() && !isStandardVanillaSubdir) {
+                    // Never let a nested third-party add-on texture (e.g. displaydelight/famer/glass.png)
+                    // clobber an existing vanilla/pack block texture from root or a different subfolder!
+                    if (isMerFile) {
+                        const std::string base = stem.ends_with("_mers") ? stem.substr(0u, stem.size() - 5u) : stem.substr(0u, stem.size() - 4u);
+                        auto mit = merStemToRelDir.find(base);
+                        if (merStemToRaw.find(base) != merStemToRaw.end() && (mit == merStemToRelDir.end() || mit->second != relDir)) {
+                            continue;
+                        }
+                    } else {
+                        auto sit = stemToRelDir.find(stem);
+                        if (stemToRaw.find(stem) != stemToRaw.end() && (sit == stemToRelDir.end() || sit->second != relDir)) {
+                            continue;
+                        }
+                    }
+                }
                 std::vector<uint8_t> bytes;
                 if (ReadFileBytes(f.path(), bytes)) {
                     ingestStemBytes(stem, bytes.data(), bytes.size(), isTga);
+                    if (isMerFile) {
+                        const std::string base = stem.ends_with("_mers") ? stem.substr(0u, stem.size() - 5u) : stem.substr(0u, stem.size() - 4u);
+                        merStemToRelDir[base] = relDir;
+                    } else {
+                        stemToRelDir[stem] = relDir;
+                    }
                 }
             }
         }
@@ -1102,8 +1137,23 @@ void BlockVisualRegistry::RebuildSync(const std::filesystem::path& worldDir) noe
     copyAlias("wooden_door_top", "door_wood_upper");
     copyAlias("wooden_door_bottom", "door_wood_lower");
     copyAlias("oak_trapdoor", "trapdoor");
+    copyAlias("iron_chain", "chain1");
+    copyAlias("chain", "chain1");
     copyAlias("iron_chain", "chain");
     copyAlias("chain", "iron_chain");
+    copyAlias("copper_chain", "copper_chain1");
+    copyAlias("exposed_copper_chain", "exposed_copper_chain1");
+    copyAlias("weathered_copper_chain", "weathered_copper_chain1");
+    copyAlias("oxidized_copper_chain", "oxidized_copper_chain1");
+    copyAlias("torch", "torch_on");
+    copyAlias("redstone_torch", "redstone_torch_on");
+    copyAlias("unlit_redstone_torch", "redstone_torch_off");
+    copyAlias("campfire_fire", "campfire");
+    copyAlias("soul_campfire_fire", "soul_campfire");
+    copyAlias("bell", "bell_side");
+    copyAlias("pointed_dripstone", "pointed_dripstone_up_tip");
+    copyAlias("moss_carpet", "moss_block");
+    copyAlias("pale_moss_carpet", "pale_moss_block");
     copyAlias("poppy", "flower_rose");
     copyAlias("dandelion", "flower_dandelion");
     copyAlias("blue_orchid", "flower_blue_orchid");
@@ -1175,6 +1225,20 @@ bool BlockVisualRegistry::QueryBlockTileByName(std::string_view fullName, Bedroc
         key = unwaxed;
     }
 
+    // Legacy Bedrock door texture stems: <wood>_door_top -> door_<wood>_upper, <wood>_door_bottom -> door_<wood>_lower
+    if (key.size() > 9u && key.ends_with("_door_top")) {
+        const std::string w = key.substr(0u, key.size() - 9u);
+        if (findExact("door_" + w + "_upper")) return true;
+        if (findExact(w + "_door_upper")) return true;
+        if ((w == "oak" || w == "wooden") && findExact("door_wood_upper")) return true;
+    }
+    if (key.size() > 12u && key.ends_with("_door_bottom")) {
+        const std::string w = key.substr(0u, key.size() - 12u);
+        if (findExact("door_" + w + "_lower")) return true;
+        if (findExact(w + "_door_lower")) return true;
+        if ((w == "oak" || w == "wooden") && findExact("door_wood_lower")) return true;
+    }
+
     // Deterministic shape-suffix fallback so stairs/slabs/walls/fences/gates/buttons inherit base block textures
     static constexpr const char* kShapeSuffixes[] = {
         "_double_slab", "_stairs", "_slab", "_wall", "_fence_gate", "_fence",
@@ -1191,11 +1255,28 @@ bool BlockVisualRegistry::QueryBlockTileByName(std::string_view fullName, Bedroc
             if (findExact("planks_" + base)) return true;
         }
     }
-    // Modern dyed blocks fallback (e.g. cyan_stained_glass_pane -> glass_cyan / stained_glass_cyan)
+    // Modern dyed blocks fallback (e.g. light_blue_stained_glass[_pane] -> glass_light_blue, light_gray -> silver)
     if (key.ends_with("_pane") && key.size() > 5u) {
         const std::string base = key.substr(0u, key.size() - 5u);
         if (findExact(base)) return true;
+        key = base;
     }
+    auto tryDyedStem = [&](const char* suffix, const char* prefix) noexcept -> bool {
+        const size_t slen = std::strlen(suffix);
+        if (key.size() <= slen || key.compare(key.size() - slen, slen, suffix) != 0) return false;
+        const std::string col = key.substr(0u, key.size() - slen);
+        if (findExact(std::string(prefix) + col)) return true;
+        if (col == "light_gray" && findExact(std::string(prefix) + "silver")) return true;
+        return false;
+    };
+    if (tryDyedStem("_stained_glass", "glass_")) return true;
+    if (tryDyedStem("_stained_glass", "stained_glass_")) return true;
+    if (tryDyedStem("_wool", "wool_colored_")) return true;
+    if (tryDyedStem("_carpet", "wool_colored_")) return true;
+    if (tryDyedStem("_concrete", "concrete_")) return true;
+    if (tryDyedStem("_concrete_powder", "concrete_powder_")) return true;
+    if (tryDyedStem("_glazed_terracotta", "glazed_terracotta_")) return true;
+    if (!key.ends_with("_glazed_terracotta") && tryDyedStem("_terracotta", "hardened_clay_stained_")) return true;
     return false;
 }
 
@@ -1291,11 +1372,44 @@ uint32_t BlockVisualRegistry::LookupCutoutMaskId(std::string_view shortName) con
         { "jungle_leaves",      "leaves_jungle" },
         { "acacia_leaves",      "leaves_acacia" },
         { "dark_oak_leaves",    "leaves_big_oak" },
+        { "wither_rose",        "flower_wither_rose" },
+        { "sugar_cane",         "reeds" },
+        { "tall_grass_top",     "double_plant_grass_top" },
+        { "tall_grass_bottom",  "double_plant_grass_bottom" },
+        { "large_fern_top",     "double_plant_fern_top" },
+        { "large_fern_bottom",  "double_plant_fern_bottom" },
+        { "sunflower_top",      "double_plant_sunflower_top" },
+        { "sunflower_bottom",   "double_plant_sunflower_bottom" },
+        { "lilac_top",          "double_plant_syringa_top" },
+        { "lilac_bottom",       "double_plant_syringa_bottom" },
+        { "rose_bush_top",      "double_plant_rose_top" },
+        { "rose_bush_bottom",   "double_plant_rose_bottom" },
+        { "peony_top",          "double_plant_paeonia_top" },
+        { "peony_bottom",       "double_plant_paeonia_bottom" },
     };
     for (const auto& [a, b] : kAliases) {
         if (key == a) {
             if (uint32_t id = findM(b)) return id;
         }
+    }
+    if (key.size() > 6u && key.ends_with("_tulip")) {
+        if (uint32_t id = findM("flower_tulip_" + key.substr(0u, key.size() - 6u))) return id;
+    }
+    if (key.size() > 8u && key.ends_with("_sapling")) {
+        if (uint32_t id = findM("sapling_" + key.substr(0u, key.size() - 8u))) return id;
+    }
+    if (key.size() > 7u && key.ends_with("_leaves")) {
+        if (uint32_t id = findM("leaves_" + key.substr(0u, key.size() - 7u))) return id;
+    }
+    if (key.size() > 9u && key.ends_with("_door_top")) {
+        const std::string w = key.substr(0u, key.size() - 9u);
+        if (uint32_t id = findM("door_" + w + "_upper")) return id;
+        if (uint32_t id = findM(w + "_door_upper")) return id;
+    }
+    if (key.size() > 12u && key.ends_with("_door_bottom")) {
+        const std::string w = key.substr(0u, key.size() - 12u);
+        if (uint32_t id = findM("door_" + w + "_lower")) return id;
+        if (uint32_t id = findM(w + "_door_lower")) return id;
     }
     return 0u;
 }
