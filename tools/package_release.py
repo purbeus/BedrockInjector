@@ -252,7 +252,6 @@ for item in BedrockInjector.dll bedrock_mods.json offsets.json VibrantPT Bedrock
         cp -rf "${SUITE_ROOT}/${item}" "${GAME_DIR}/BedrockRuntime/"
     fi
 done
-cp -f "${SUITE_ROOT}/bedrock_mods.json" "${GAME_DIR}/bedrock_mods.json"
 
 # Copy optional cross-vendor upscaler DLLs (AMD FSR / Intel XeSS) if supplied in SteamDeck/ or VibrantPT/
 for dll in amd_fidelityfx_loader_dx12.dll amd_fidelityfx_upscaler_dx12.dll amd_fidelityfx_dx12.dll libxess.dll; do

@@ -273,8 +273,23 @@ DWORD WINAPI ProxyLoaderThread(LPVOID lpParam) {
             continue;
         }
 
-        std::filesystem::path dllPath = std::filesystem::path(Utf8ToWide(mod.dllRelPath));
-        if (dllPath.is_relative()) dllPath = baseDir / dllPath;
+        std::wstring relW = Utf8ToWide(mod.dllRelPath);
+        for (wchar_t& ch : relW) {
+            if (ch == L'/') ch = L'\\';
+        }
+        std::filesystem::path dllPath(relW);
+        if (dllPath.is_relative()) {
+            const std::filesystem::path primary = baseDir / dllPath;
+            std::error_code fEc;
+            if (std::filesystem::is_regular_file(primary, fEc)) {
+                dllPath = primary;
+            } else if (const auto fallback = baseDir / L"BedrockRuntime" / dllPath;
+                       std::filesystem::is_regular_file(fallback, fEc)) {
+                dllPath = fallback;
+            } else {
+                dllPath = primary;
+            }
+        }
 
         wchar_t fullBuf[MAX_PATH]{};
         const DWORD len = ::GetFullPathNameW(dllPath.c_str(), MAX_PATH, fullBuf, nullptr);
